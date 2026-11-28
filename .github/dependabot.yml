@@ -1,0 +1,16 @@
+# Python locks are hashed uv exports with their own cool-off; refresh them with
+# `make lock` rather than Dependabot so build dependencies stay consistent.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directory: /
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}
+  - package-ecosystem: npm
+    directory: /api/frontend
+    schedule: {interval: weekly}
+    cooldown: {default-days: 7}

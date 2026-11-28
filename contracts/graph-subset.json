@@ -1,0 +1,28 @@
+{
+  "base_url": "https://graph.microsoft.com/v1.0",
+  "permissions": ["Files.Read.All", "offline_access"],
+  "allowed_methods": ["GET"],
+  "authentication": "MSAL public-client device flow, Microsoft consumers authority",
+  "endpoints": [
+    "/me/drive",
+    "/me/drive/root/children",
+    "/me/drive/items/{item_id}/children",
+    "/me/drive/sharedWithMe",
+    "/shares/{share_id}/driveItem",
+    "/drives/{drive_id}/items/{item_id}/children",
+    "/drives/{drive_id}/items/{folder_id}/delta",
+    "/drives/{drive_id}/root/delta",
+    "/drives/{drive_id}/items/{item_id}/content"
+  ],
+  "pagination": "@odata.nextLink",
+  "checkpoint": "@odata.deltaLink",
+  "item_fields": ["id", "name", "size", "eTag", "cTag", "file", "folder", "remoteItem", "deleted", "parentReference", "photo", "createdDateTime", "lastModifiedDateTime", "@microsoft.graph.downloadUrl"],
+  "errors": {
+    "401": "Try silent token renewal; require reauthentication on invalid grant",
+    "404": "Restore candidate unavailable; try another linked item",
+    "410": "Delta token rejected; restart enumeration without losing local photos",
+    "429": "Honor Retry-After before retrying",
+    "503": "Honor Retry-After before retrying"
+  },
+  "safety": "Never PUT, PATCH, POST or DELETE Graph drive items. Do not compare downloaded bytes with Graph hash or size (Live Photo stills differ)."
+}

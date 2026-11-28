@@ -1,0 +1,4 @@
+tests/browser-data-*/
+frontend/.browser-binaries/
+frontend/test-results/
+frontend/playwright-report/

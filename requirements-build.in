@@ -1,0 +1,7 @@
+# Build backends for the sdist-only packages (pyvips, insightface) and the
+# local project. Installed from a hashed lock so `pip --no-build-isolation`
+# never fetches unpinned build tools. Regenerate with `make lock`.
+setuptools>=75
+cython>=3,<4
+cffi>=1
+numpy>=2,<3

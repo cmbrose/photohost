@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "photohost"
+version = "0.1.0"
+description = "Isolated, LAN-only personal OneDrive photo library"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.32,<1",
+  "httpx>=0.28,<1",
+  "msal>=1.31,<2",
+  "sqlite-vec==0.1.6",
+  "Pillow>=13,<14",
+  "pillow-heif>=0.21,<2",
+  "numpy>=2,<3",
+  "psutil>=6,<8",
+  "pyvips>=2.2,<4",
+]
+
+[project.optional-dependencies]
+test = [
+  "pytest>=8,<10",
+  "pytest-asyncio>=0.24,<2",
+  "pyvips-binary>=8.16",
+]
+ml = [
+  "torch==2.14.1",
+  "torchvision==0.29.1",
+  "open_clip_torch>=3.3,<4",
+  "transformers>=5.10,<6",
+  "sentencepiece>=0.2,<1",
+  "protobuf>=5,<8",
+  "insightface==0.7.3",
+  "onnxruntime-gpu==1.31.1",
+]
+
+[tool.setuptools.packages.find]
+include = ["contracts*", "sync*", "worker*", "api*", "fixtures*"]
+
+[tool.setuptools.package-data]
+contracts = ["migrations/*.sql", "*.json"]
+api = ["frontend/dist/**/*", "changelog.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "sync/tests", "worker/tests", "api/tests"]
+addopts = "-q"
+asyncio_default_fixture_loop_scope = "function"

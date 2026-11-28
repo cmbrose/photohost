@@ -1,0 +1,263 @@
+name: photohost
+
+x-service: &service
+  image: photohost:${PHOTOHOST_IMAGE_TAG:-local}
+  build:
+    context: .
+    target: base
+  restart: unless-stopped
+  user: "1000:1000"
+  init: true
+  read_only: true
+  tmpfs:
+    - /tmp:size=256m,noexec,nosuid
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  pids_limit: 128
+  cpus: 0.5
+  mem_limit: 512m
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+  networks: [backend]
+  environment: &environment
+    PHOTOHOST_ROOT: /srv/photohost
+    PHOTOHOST_CLIENT_ID: ${PHOTOHOST_CLIENT_ID:-}
+    PHOTOHOST_SYNC_URL: http://sync:8001
+    PHOTOHOST_ALLOWED_HOSTS: ${PHOTOHOST_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}
+    # Sync and the worker refuse to treat a missing or empty originals mount as a library with no photos.
+    PHOTOHOST_REQUIRE_ORIGINALS_MARKER: "1"
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+
+services:
+  suggestion-agent:
+    image: photohost:local
+    profiles: [suggestions]
+    entrypoint: [flock, --shared, --nonblock, /run/photohost-schema.lock, photohost-entrypoint]
+    command: [python, -m, api.suggestion_agent, inbox]
+    user: "1000:1000"
+    init: true
+    read_only: true
+    network_mode: none
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 32
+    cpus: 0.5
+    mem_limit: 256m
+    volumes:
+      - /srv/photohost/run/schema.lock:/run/photohost-schema.lock:ro
+      - /srv/photohost/db:/srv/photohost/db
+      - /srv/photohost/run/suggestion-router:/srv/photohost/run/suggestion-router
+
+  health-watch:
+    image: photohost:local
+    build: {context: ., target: base}
+    command: [python, deploy/health_watch.py]
+    restart: unless-stopped
+    user: "1000:1000"
+    init: true
+    read_only: true
+    # Probe the published nginx listener, not an in-process API function.
+    network_mode: host
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 16
+    # The probe and incident consumer can start together under the same quota.
+    cpus: 0.3
+    mem_limit: 64m
+    environment:
+      PHOTOHOST_PORT: ${PHOTOHOST_PORT:-80}
+    volumes:
+      - /srv/photohost/incidents:/srv/photohost/incidents
+      - /srv/photohost/run/health:/run/photohost-status:ro
+      - /srv/photohost/deploy.lock:/run/deploy.lock:ro
+    logging:
+      driver: json-file
+      options: {max-size: "1m", max-file: "3"}
+
+  migrate:
+    <<: *service
+    restart: "no"
+    depends_on: {}
+    command: [python, -m, contracts.migrate]
+    volumes:
+      - /srv/photohost/db:/srv/photohost/db
+
+  sync:
+    <<: *service
+    image: photohost-sync:${PHOTOHOST_IMAGE_TAG:-local}
+    build: {context: ., target: sync-service}
+    command: [python, -m, sync]
+    mem_limit: 768m
+    # Sync uses this egress network for Microsoft Graph/OneDrive.
+    networks: [backend, egress]
+    volumes:
+      - /srv/photohost/db:/srv/photohost/db
+      - /srv/photohost/originals:/srv/photohost/originals
+      - /srv/photohost/secrets:/srv/photohost/secrets
+
+  worker:
+    <<: *service
+    image: photohost-worker:${PHOTOHOST_IMAGE_TAG:-local}
+    build: {context: ., target: ml}
+    command: [python, -m, worker, --device, cuda]
+    cpus: ${PHOTOHOST_WORKER_CPUS:-2}
+    mem_limit: ${PHOTOHOST_WORKER_MEMORY:-6g}
+    pids_limit: 256
+    environment:
+      <<: *environment
+      # Full-speed hours are local time; Start-PhotoHost.ps1 records the Windows time zone.
+      TZ: ${PHOTOHOST_TZ:-UTC}
+    volumes:
+      - /srv/photohost/db:/srv/photohost/db
+      - /srv/photohost/originals:/srv/photohost/originals:ro
+      - /srv/photohost/derived:/srv/photohost/derived
+      - /srv/photohost/models:/srv/photohost/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+  # Explicit, operator-run model/GeoNames download: `docker compose run --rm provision`.
+  # It sees only the models directory and is the only ML container with internet.
+  provision:
+    <<: *service
+    image: photohost-worker:local
+    build: {context: ., target: ml}
+    profiles: [provision]
+    restart: "no"
+    depends_on: {}
+    command: [python, -m, worker.provision, all]
+    cpus: 2
+    mem_limit: 4g
+    networks: [egress]
+    volumes:
+      - /srv/photohost/models:/srv/photohost/models
+
+  api:
+    <<: *service
+    image: photohost-worker:${PHOTOHOST_IMAGE_TAG:-local}
+    build: {context: ., target: ml}
+    command: [python, -m, api]
+    cpus: 1
+    mem_limit: 2g
+    environment:
+      <<: *environment
+      PHOTOHOST_RELEASE: ${PHOTOHOST_RELEASE:-}
+      PHOTOHOST_SLOT: api
+      PHOTOHOST_ALLOWED_HOSTS: ${PHOTOHOST_ALLOWED_HOSTS:-localhost,127.0.0.1,::1}${PHOTOHOST_TAILSCALE_HOST:+,${PHOTOHOST_TAILSCALE_HOST:-}}
+    volumes:
+      - /srv/photohost/run/routing:/run/photohost-routing:ro
+      - /srv/photohost/run/routing/api/socket:/run/photohost-api
+      - /srv/photohost/db:/srv/photohost/db
+      - /srv/photohost/originals:/srv/photohost/originals:ro
+      - /srv/photohost/derived:/srv/photohost/derived:ro
+      - /srv/photohost/models:/srv/photohost/models:ro
+      - /srv/photohost/backups:/srv/photohost/backups
+
+  api-green:
+    extends: {service: api}
+    environment:
+      PHOTOHOST_SLOT: api-green
+    volumes:
+      - /srv/photohost/run/routing/api-green/socket:/run/photohost-api
+
+  web:
+    # Unprivileged variant: runs as uid 101 and keeps pid/temp files under /tmp.
+    image: nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop: [ALL]
+    cpus: 0.25
+    mem_limit: 64m
+    # A HUP starts 16 new workers before the previous generation drains.
+    pids_limit: 64
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "${PHOTOHOST_BIND:-0.0.0.0}:${PHOTOHOST_PORT:-80}:8080"
+    volumes:
+      - /srv/photohost/run/ingress/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - /srv/photohost/run/routing:/run/photohost-routing:ro
+    # Published ports need a non-internal network; nginx makes no outbound calls.
+    networks: [backend, frontend, tailscale_proxy]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  tailscale-relay:
+    image: nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
+    profiles: [tailscale]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.25
+    mem_limit: 64m
+    pids_limit: 32
+    volumes:
+      - /srv/photohost/run/ingress/tailscale/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    networks: [tailscale_proxy, tailscale_egress]
+    depends_on: [web]
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  tailscale:
+    image: tailscale/tailscale:v1.104.4@sha256:ed6480b33c6eb67c9cbd203ed42b9fb57e361986725b6856def71b7a3d9e276c
+    profiles: [tailscale]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+      - /var/run/tailscale:size=4m,noexec,nosuid
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 0.5
+    mem_limit: 256m
+    pids_limit: 64
+    environment:
+      TS_HOSTNAME: photos
+      TS_USERSPACE: "true"
+      # WSL's 1280-byte underlay needs room for WireGuard's 80-byte overhead.
+      TS_DEBUG_MTU: "1200"
+      TS_AUTH_ONCE: "true"
+      TS_AUTHKEY: file:/var/lib/tailscale/auth.key
+      TS_EXTRA_ARGS: --advertise-tags=tag:photohost
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /etc/photohost-tailscale/serve.json
+    volumes:
+      - /srv/photohost/tailscale:/var/lib/tailscale
+      - /srv/photohost/run/ingress/tailscale:/etc/photohost-tailscale:ro
+    network_mode: service:tailscale-relay
+    depends_on:
+      tailscale-relay: {condition: service_started, restart: true}
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+networks:
+  # Internal: no route off the host, so the worker/API can never upload photos,
+  # vectors or state even if a dependency tries to phone home.
+  backend:
+    driver: bridge
+    internal: true
+  egress:
+    driver: bridge
+  frontend:
+    driver: bridge
+  # Tailscale can reach only the web proxy, not the backend or sync networks.
+  tailscale_proxy:
+    driver: bridge
+    internal: true
+  tailscale_egress:
+    driver: bridge
