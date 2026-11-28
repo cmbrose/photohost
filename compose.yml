@@ -170,7 +170,7 @@ services:
 
   web:
     # Unprivileged variant: runs as uid 101 and keeps pid/temp files under /tmp.
-    image: nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
+    image: nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -193,7 +193,7 @@ services:
       options: {max-size: "10m", max-file: "3"}
 
   tailscale-relay:
-    image: nginxinc/nginx-unprivileged:1.28-alpine@sha256:7377697a821c131a924a7105fafbe7414db4e9fcc77a6f08f776f33f141ec3f8
+    image: nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
     profiles: [tailscale]
     restart: unless-stopped
     read_only: true
