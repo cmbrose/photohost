@@ -93,6 +93,14 @@ when returning to the same selection from the landing page, but only until
 leaving the Memories page; **Reset selection** restores the original sample.
 Each selection can exclude up to 2,000 photos before it must be reset.
 
+The slideshow's **Photo details** button opens the shown photo in the same
+Photo details view as the library, where faces, categories and junk can be
+handled. Junk there opens the next photo in the memory, and closing returns to
+the photo last viewed. The memory is then resynced: a junked photo is dropped
+and replaced, and a photo the server no longer matches after a relabel is
+replaced too. Photos whose match changed only through another photo's label are
+not tracked, so a later replacement may be refused and the page then offers
+reset.
 Endpoints are `GET /photos/api/memories/options`, `GET /photos/api/memories`,
 `GET /photos/api/memories/suggestions` and the read-only
 `POST /photos/api/memories/replace` (same selection query, a JSON body of

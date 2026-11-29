@@ -70,6 +70,8 @@
   let selectionAlbum = '';
   let detail = null;
   let lightboxGroupId = null;
+  let lightboxList = null;
+  let lightboxReturn = null;
   let viewerNode;
   let viewerVersion = 0;
   let savingDetail = false;
@@ -649,16 +651,45 @@
     const version = ++viewerVersion;
     return perform(() => showPhoto(photo.id, groupId, version));
   }
+  // Memories supplies its own photo list. `back.before` runs once the photo has loaded, and `back.onclose` learns what changed.
+  // Returns an error message, or '' once the photo is open.
+  async function openFromMemories(photo, list, back) {
+    const version = ++viewerVersion;
+    await perform(async () => {
+      const loaded = await api(`/photos/${photo.id}`);
+      if (version !== viewerVersion) return;
+      back.before();
+      detail = loaded;
+      lightboxGroupId = null;
+      lightboxList = list;
+      lightboxError = ''; splitFaces = new Set();
+      showMetadata = true;
+      lightboxReturn = { ...back, junked: new Set(), changed: new Set() };
+    });
+    if (detail?.id === photo.id) return '';
+    const message = error || 'Photo details could not be opened.';
+    error = '';
+    return message;
+  }
   function closeLightbox() {
     viewerVersion++;
-    detail = null; lightboxGroupId = null; lightboxError = '';
+    const back = lightboxReturn;
+    const id = detail?.id;
+    lightboxReturn = null;
+    detail = null; lightboxGroupId = null; lightboxList = null; lightboxError = '';
+    if (!back || id == null) return;
+    const report = () => back.onclose({ id, junked: [...back.junked], changed: [...back.changed] });
+    // A junk save still in flight finishes recording its photo first.
+    if (back.saving) back.saving.then(report); else report();
   }
   function viewerPhotos() {
+    if (lightboxList) return lightboxList;
     if (lightboxGroupId !== null) return (groups[lightboxGroupId] || []).filter(p => !p.decision);
     return page === 'triage' ? photos.filter(p => p.group_id == null) : photos;
   }
   function peopleChanged(photoId) {
     return ({ faces, tagged, photoFaceToken }) => {
+      lightboxReturn?.changed.add(photoId);
       if (detail?.id === photoId) detail = { ...detail, faces, people: tagged, photo_face_token: photoFaceToken };
     };
   }
@@ -672,11 +703,21 @@
     if (savingDetail || !detail) return;
     savingDetail = true;
     const id = detail.id, route = pageVersion, viewer = ++viewerVersion;
+    const back = lightboxReturn;
+    let saved;
     try {
       if (decision !== 'junk') { await decide([id], decision); return; }
       const before = viewerPhotos(), at = before.findIndex(p => p.id === id);
+      if (back) back.saving = new Promise(resolve => { saved = resolve; });
       await perform(async () => {
-        await api('/decisions', { method: 'POST', body: { photo_ids: [id], decision } });
+        try {
+          await api('/decisions', { method: 'POST', body: { photo_ids: [id], decision } });
+          // A memory forgets a junked photo at once, so stepping back cannot reach it.
+          if (back) {
+            back.junked.add(id);
+            if (lightboxReturn === back) lightboxList = lightboxList.filter(p => p.id !== id);
+          }
+        } finally { saved?.(); }
         try {
           if (route !== pageVersion) return;
           await navigate(page, filter, placeRegion, 'refresh-detail');
@@ -766,6 +807,7 @@
       if (type === 'split') {
         await api('/people/split', { method: 'POST', body: { face_ids: [...splitFaces], name: dialogValue,
           ...(detail.photo_face_token ? { photo_face_token: detail.photo_face_token } : {}) } });
+        lightboxReturn?.changed.add(detail.id);
         detail = await api(`/photos/${detail.id}`); splitFaces = new Set();
       }
       if (type.endsWith('-album')) albumsLoadedAt = 0;
@@ -1176,7 +1218,7 @@
     {:else if page === 'changelog'}
       <Changelog request={api}/>
     {:else if page === 'memories'}
-      <Memories request={api} {navigate}/>
+      <Memories request={api} {navigate} openPhoto={openFromMemories}/>
     {:else if page === 'suggestions'}
       {#key filter.id || 'list'}<Suggestions request={api} {navigate} id={filter.id || null} contextPage={suggestionContext} obscured={!!(mobileNav || (mention && searchFocused))}/>{/key}
     {:else if page === 'blind-faces'}

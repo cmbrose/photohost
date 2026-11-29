@@ -237,7 +237,7 @@ test('Memories slideshow plays, steps and closes on a phone', async ({ page }) =
   }
 
   // The picture and every control fit in the first screen without scrolling.
-  for (const target of [show.getByRole('img'), show.getByRole('button', { name: 'Close slideshow' }), show.getByRole('button', { name: 'Previous photo' }),
+  for (const target of [show.getByRole('img'), show.getByRole('button', { name: 'Close slideshow' }), show.getByRole('button', { name: 'Photo details' }), show.getByRole('button', { name: 'Previous photo' }),
     show.getByRole('button', { name: 'Pause slideshow' }), show.getByRole('button', { name: 'Next photo' }), show.getByLabel('Seconds each')]) {
     const box = await target.boundingBox();
     expect(box.x).toBeGreaterThanOrEqual(0);
@@ -245,7 +245,7 @@ test('Memories slideshow plays, steps and closes on a phone', async ({ page }) =
     expect(box.x + box.width).toBeLessThanOrEqual(390);
     expect(box.y + box.height).toBeLessThanOrEqual(844);
   }
-  for (const name of ['Close slideshow', 'Previous photo', 'Pause slideshow', 'Next photo']) {
+  for (const name of ['Close slideshow', 'Photo details', 'Previous photo', 'Pause slideshow', 'Next photo']) {
     const box = await show.getByRole('button', { name }).boundingBox();
     expect(box.width).toBeGreaterThanOrEqual(44);
     expect(box.height).toBeGreaterThanOrEqual(44);
@@ -557,6 +557,182 @@ test('batch replacements preserve other photos, survive landing navigation, and 
   await page.getByRole('button', { name: 'Reset selection', exact: true }).click();
   await expect(page.locator('.tile')).toHaveCount(5);
   expect(await overflows(page)).toBe(false);
+});
+
+const POOL = YEARS.flatMap(g => g.items);
+const lightbox = page => page.getByRole('dialog', { name: 'Photograph viewer' });
+const slideshow = page => page.getByRole('dialog', { name: 'Slideshow: Alex through the years' });
+const replacement = items => ({ ...answer(new URLSearchParams({ mode: 'person_years', person_id: 7 })),
+  groups: [group('all', 'All years', items)], shown: items.length, total_matches: items.length });
+
+// Stands in for the Photo details response; `state.fail` makes it fail and `faces` labels photo 3.
+async function mockDetails(page, state = {}, faces = []) {
+  const requested = [];
+  await page.route('**/photos/media/face/**', route => route.fulfill({ contentType: 'image/svg+xml', body: PICTURE }));
+  await page.route(/\/photos\/api\/labels$/, route => route.fulfill({ json: { items: [] } }));
+  await page.route(/\/photos\/api\/photos\/\d+(\?|$)/, route => {
+    const id = Number(new URL(route.request().url()).pathname.split('/').pop());
+    requested.push(id);
+    if (state.fail) return route.fulfill({ status: 500, json: { detail: 'Could not load photo.' } });
+    const item = POOL.find(p => p.id === id);
+    return route.fulfill({ json: { ...item, bytes: 52000, original_url: `/photos/media/original/${item.sha256}`, source_items: [],
+      faces: id === 3 ? faces : [], people: [], albums: [], labels: [], taken_at_local: item.sort_at, taken_at_source: 'EXIF',
+      decision: null, photo_face_token: null } });
+  });
+  return requested;
+}
+
+for (const [where, viewport] of [['a phone', { width: 390, height: 844 }], ['a desktop', { width: 1280, height: 800 }]]) {
+  test(`Memories slideshow opens the shown photo's details on ${where} and returns to it`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const requested = await mockDetails(page);
+    const edits = [];
+    await page.route(/\/photos\/api\/memories\/replace\?/, route => { edits.push(route.request().postDataJSON()); return route.abort(); });
+    await open(page);
+    await page.getByRole('button', { name: /Open June 1, 2019/ }).click();
+    const show = slideshow(page);
+    await expect(show.getByText('2 of 5')).toBeVisible();
+    const details = show.getByRole('button', { name: 'Photo details' });
+    const box = await details.boundingBox();
+    expect(box.width).toBeGreaterThanOrEqual(44);
+    expect(box.height).toBeGreaterThanOrEqual(44);
+    expect((await show.locator('.show-title strong').boundingBox()).width).toBeGreaterThanOrEqual(100);
+
+    await details.click();
+    const viewer = lightbox(page);
+    await expect(viewer.getByRole('heading', { name: 'Photo details' })).toBeVisible();
+    await expect(viewer.getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(2));
+    await expect(show).toBeHidden();
+    expect(requested).toEqual([2]);
+    expect(await overflows(page)).toBe(false);
+    await viewer.getByRole('button', { name: 'Close photograph' }).click();
+    await expect(viewer).toHaveCount(0);
+
+    await expect(show.getByText('2 of 5')).toBeVisible();
+    await expect(show.getByRole('button', { name: 'Play slideshow' })).toBeVisible();
+    await expect(show.getByRole('img', { name: /June 1, 2019/ })).toBeVisible();
+    expect(edits).toEqual([]);
+
+    // The Slideshow button plays, Details pauses it, and the viewer's arrows move on to the next photo.
+    await show.getByRole('button', { name: 'Close slideshow' }).click();
+    await page.getByRole('button', { name: 'Slideshow', exact: true }).click();
+    await expect(show.getByRole('button', { name: 'Pause slideshow' })).toBeVisible();
+    await show.getByRole('button', { name: 'Photo details' }).click();
+    await expect(lightbox(page)).toBeVisible();
+    expect(requested.at(-1)).toBe(1);
+    await page.keyboard.press('ArrowRight');
+    await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(2));
+    await page.keyboard.press('Escape');
+    await expect(lightbox(page)).toHaveCount(0);
+    await expect(show.getByText('2 of 5')).toBeVisible();
+    await expect(show.getByRole('button', { name: 'Play slideshow' })).toBeVisible();
+  });
+}
+
+test('Memories slideshow keeps going and says so when the photo details cannot open', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state = { fail: true };
+  await mockDetails(page, state);
+  await open(page);
+  await page.getByRole('button', { name: /Open August 1, 2019/ }).click();
+  const show = slideshow(page);
+  await show.getByRole('button', { name: 'Photo details' }).click();
+  await expect(show.getByRole('alert')).toHaveText('Could not load photo.');
+  await expect(show.getByText('3 of 5')).toBeVisible();
+  await expect(lightbox(page)).toHaveCount(0);
+  const stage = await show.locator('.stage').boundingBox();
+  const caption = await show.locator('.show-caption').boundingBox();
+  expect(stage.y + stage.height).toBeLessThanOrEqual(caption.y + 1);
+  expect(await overflows(page)).toBe(false);
+  state.fail = false;
+  await show.getByRole('button', { name: 'Photo details' }).click();
+  await expect(lightbox(page).getByRole('heading', { name: 'Photo details' })).toBeVisible();
+  await lightbox(page).getByRole('button', { name: 'Close photograph' }).click();
+  await expect(show.getByRole('alert')).toHaveCount(0);
+});
+
+test('junking a photo from its details removes it from the memory and fills its place', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockDetails(page);
+  const decisions = [];
+  const edits = [];
+  await page.route(/\/photos\/api\/decisions$/, route => { decisions.push(route.request().postDataJSON()); return route.fulfill({ json: {} }); });
+  await page.route(/\/photos\/api\/memories\/replace\?/, route => {
+    const edit = route.request().postDataJSON();
+    edits.push(edit);
+    return route.fulfill({ json: replacement([...POOL.filter(p => edit.keep_ids.includes(p.id)), photo(6, '2021-12-25T10:00:00')].sort((a, b) => a.id - b.id)) });
+  });
+  await open(page);
+  await page.getByRole('button', { name: /Open June 1, 2019/ }).click();
+  const show = slideshow(page);
+  await show.getByRole('button', { name: 'Photo details' }).click();
+  await lightbox(page).getByRole('button', { name: 'Junk', exact: true }).click();
+
+  // Like the library, Junk moves on to the next photo; the junked one cannot be stepped back to.
+  await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(3));
+  await expect(page.getByText('Moved to junk. Local originals are retained for the grace period.')).toBeVisible();
+  await page.keyboard.press('ArrowLeft');
+  await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(1));
+  await page.keyboard.press('ArrowRight');
+  await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(3));
+  expect(edits).toEqual([]);
+  await lightbox(page).getByRole('button', { name: 'Close photograph' }).click();
+
+  await expect(show.getByText('2 of 5')).toBeVisible();
+  await expect(lightbox(page)).toHaveCount(0);
+  expect(decisions).toEqual([{ photo_ids: [2], decision: 'junk' }]);
+  expect(edits).toEqual([{ keep_ids: [1, 3, 4, 5], exclude_ids: [] }]);
+  await expect(show.getByRole('img', { name: /August 1, 2019/ })).toBeVisible();
+  await expect(show.getByRole('button', { name: 'Play slideshow' })).toBeVisible();
+  await show.getByRole('button', { name: 'Close slideshow' }).click();
+  await expect(page.locator('.tile')).toHaveCount(5);
+  await expect(page.getByRole('button', { name: /Open June 1, 2019/ })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Open December 25, 2021/ })).toHaveCount(1);
+  await expect(page.locator('.replacement-notice')).toHaveText('Removed 1 from this memory; added 1 replacement.');
+});
+
+test('relabeling a face from the details keeps the memory current when the photo no longer matches', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockDetails(page, {}, [{ id: 31, person_id: 7, name: 'Alex' }]);
+  await page.route(/\/photos\/api\/faces\/31\/people$/, route => route.fulfill({ json: { items: [{ person_id: 8, name: 'Sam' }] } }));
+  await page.route(/\/photos\/api\/faces\/31\/label$/, route => route.fulfill({ json: { id: 31, person_id: null, name: null } }));
+  const edits = [];
+  await page.route(/\/photos\/api\/memories\/replace\?/, route => {
+    const edit = route.request().postDataJSON();
+    edits.push(edit);
+    if (edit.keep_ids.includes(3)) return route.fulfill({ status: 422, json: { detail: 'The photos to keep no longer match this memory.' } });
+    return route.fulfill({ json: replacement([...POOL.filter(p => edit.keep_ids.includes(p.id)), photo(6, '2021-12-25T10:00:00')].sort((a, b) => a.id - b.id)) });
+  });
+  await open(page);
+  await page.getByRole('button', { name: /Open August 1, 2019/ }).click();
+  const show = slideshow(page);
+  await show.getByRole('button', { name: 'Photo details' }).click();
+  await lightbox(page).getByRole('button', { name: 'Change person: Alex' }).click();
+  await lightbox(page).getByRole('button', { name: /^Unknown/ }).click();
+  await expect(lightbox(page).locator('span.saved')).toContainText('Saved: Unknown');
+  await lightbox(page).getByRole('button', { name: 'Close photograph' }).click();
+
+  await expect(show.getByText('3 of 5')).toBeVisible();
+  expect(edits).toEqual([{ keep_ids: [1, 2, 3, 4, 5], exclude_ids: [] }, { keep_ids: [1, 2, 4, 5], exclude_ids: [] }]);
+  await show.getByRole('button', { name: 'Close slideshow' }).click();
+  await expect(page.getByRole('button', { name: /Open August 1, 2019/ })).toHaveCount(0);
+  await expect(page.locator('.replacement-notice')).toHaveText('Removed 1 from this memory; added 1 replacement.');
+});
+
+test('a memory that cannot be updated after junking a photo says so and stays in the gallery', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockDetails(page);
+  await page.route(/\/photos\/api\/decisions$/, route => route.fulfill({ json: {} }));
+  await page.route(/\/photos\/api\/memories\/replace\?/, route => route.fulfill({ status: 500, json: { detail: 'Replacement unavailable.' } }));
+  await open(page);
+  await page.getByRole('button', { name: /Open June 1, 2019/ }).click();
+  await slideshow(page).getByRole('button', { name: 'Photo details' }).click();
+  await lightbox(page).getByRole('button', { name: 'Junk', exact: true }).click();
+  await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(3));
+  await lightbox(page).getByRole('button', { name: 'Close photograph' }).click();
+  await expect(page.getByRole('alert')).toContainText('This memory could not be updated after your change. Replacement unavailable.');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('.tile')).toHaveCount(5);
 });
 
 test('a late replacement does not overwrite a different memory', async ({ page }) => {

@@ -8,6 +8,7 @@
 
   export let request;
   export let navigate = null;
+  export let openPhoto = null;
 
   const reducedMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
   let people = [];
@@ -47,6 +48,9 @@
   let maxExcluded = 2000;
   let pendingParams = null;
   let memories = new Map();
+  let opening = false;
+  let detailsError = '';
+  let destroyed = false;
 
   $: shown = result ? layout(result.groups) : { groups: [], slides: [] };
   $: slides = shown.slides;
@@ -163,22 +167,82 @@
     replacementError = '';
     notice = '';
     try {
-      const loaded = await request(`/memories/replace?${activeQuery}`, {
-        method: 'POST', body: { keep_ids: keep, exclude_ids: nextExcluded },
-      });
+      const loaded = await refill(keep, nextExcluded);
       if (mine !== sequence) return;
       result = loaded;
       excluded = nextExcluded;
       selected = [];
       selecting = false;
-      const added = loaded.shown - keep.length;
-      notice = `Removed ${removed} from this memory; added ${added} replacement${added === 1 ? '' : 's'}.`
-        + (loaded.shown < before ? ' No more matching photos are available to fill the gaps.' : '');
+      notice = replacementNotice(removed, loaded.shown - keep.length, loaded.shown < before);
       remember(activeQuery);
     } catch (e) {
       if (mine === sequence) replacementError = `Nothing was changed. ${e.message}`;
     } finally {
       if (mine === sequence) replacing = false;
+    }
+  }
+
+  function refill(keep, banned) {
+    return request(`/memories/replace?${activeQuery}`, { method: 'POST', body: { keep_ids: keep, exclude_ids: banned } });
+  }
+
+  function replacementNotice(removed, added, short) {
+    return `Removed ${removed} from this memory; added ${added} replacement${added === 1 ? '' : 's'}.`
+      + (short ? ' No more matching photos are available to fill the gaps.' : '');
+  }
+
+  async function openDetails() {
+    const photo = current;
+    if (!openPhoto || !photo || opening) return;
+    opening = true;
+    playing = false;
+    detailsError = '';
+    try { detailsError = await openPhoto(photo, slides, { before: closeShow, onclose: afterDetails }); }
+    finally { opening = false; }
+  }
+
+  // Junked photos no longer belong to the memory, and a relabeled one may not either. Relabeled photos stay if the server still accepts them.
+  async function afterDetails({ id, junked, changed }) {
+    // Wait past the current key event so an Escape that closed the viewer cannot also cancel the slideshow reopened below.
+    await new Promise(resolve => setTimeout(resolve, 0));
+    if (destroyed || screen !== 'memory') return;
+    const ids = slides.map(photo => photo.id);
+    const at = Math.max(0, ids.indexOf(id));
+    const dropped = ids.filter(value => junked.includes(value));
+    const questioned = ids.filter(value => changed.includes(value) && !dropped.includes(value));
+    if (dropped.length || questioned.length) {
+      const stay = ids.filter(value => !dropped.includes(value));
+      const mine = ++sequence;
+      replacing = true;
+      replacementError = '';
+      notice = '';
+      try {
+        let loaded;
+        try { loaded = await refill(stay, excluded); }
+        catch (e) {
+          if (!questioned.length) throw e;
+          loaded = await refill(stay.filter(value => !questioned.includes(value)), excluded);
+        }
+        if (mine !== sequence) return;
+        const next = layout(loaded.groups).slides.map(photo => photo.id);
+        const removed = ids.filter(value => !next.includes(value)).length;
+        const added = next.filter(value => !ids.includes(value)).length;
+        result = loaded;
+        selected = selected.filter(value => next.includes(value));
+        if (removed) notice = replacementNotice(removed, added, loaded.shown < ids.length);
+        remember(activeQuery);
+      } catch (e) {
+        if (mine === sequence) replacementError = `This memory could not be updated after your change. ${e.message}`;
+        return;
+      } finally {
+        if (mine === sequence) replacing = false;
+      }
+    }
+    await tick();
+    if (!slides.length) memoryTop?.focus();
+    else {
+      const kept = slides.findIndex(photo => photo.id === id);
+      openShow(kept >= 0 ? kept : Math.min(at, slides.length - 1), false);
     }
   }
 
@@ -289,7 +353,7 @@
   }
 
   onMount(setup);
-  onDestroy(() => { sequence += 1; clearTimeout(timer); settleTimers.forEach(clearTimeout); });
+  onDestroy(() => { destroyed = true; sequence += 1; clearTimeout(timer); settleTimers.forEach(clearTimeout); });
 </script>
 
 <svelte:window on:keydown={keydown}/>
@@ -427,11 +491,16 @@
   {/if}
 </div>
 
-<dialog bind:this={player} class="show" aria-label={result ? `Slideshow: ${result.title}` : 'Slideshow'} on:close={closeShow}>
+<dialog bind:this={player} class="show" aria-label={result ? `Slideshow: ${result.title}` : 'Slideshow'} on:close={() => { if (!player.open) closeShow(); }}>
   {#if current}
     <header>
       <div class="show-title"><strong>{result.title}</strong><span>{index + 1} of {slides.length}</span></div>
-      <button type="button" class="control" aria-label="Close slideshow" on:click={closeShow}><Icon name="close" size={22}/></button>
+      <div class="show-actions">
+        {#if openPhoto}
+          <button type="button" class="control" aria-label="Photo details" disabled={opening} on:click={openDetails}><Icon name="info" size={20}/><span>Details</span></button>
+        {/if}
+        <button type="button" class="control" aria-label="Close slideshow" on:click={closeShow}><Icon name="close" size={22}/></button>
+      </div>
     </header>
     <div class="stage" use:swipe>
       {#if failedId === current.id}
@@ -442,6 +511,7 @@
           draggable="false" on:load={event => slideLoaded(layer.key, event.currentTarget)} on:mediaerror={() => slideFailed(layer.data)}/>
       {/each}
     </div>
+    {#if detailsError}<p class="stage-error details-error" role="alert">{detailsError}</p>{/if}
     <p class="show-caption" aria-live={playing ? 'off' : 'polite'}>
       <span>{current.group}</span>
       <span>{caption(current)}</span>
@@ -508,6 +578,9 @@
   .show-title span { color: #b9c2b3; }
   .control { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-width: 44px; min-height: 44px; padding: 0 12px; border: 1px solid #ffffff30; border-radius: 8px; background: #ffffff14; color: #fff; font-size: 14px; }
   .control:hover { background: #ffffff26; }
+  .control:disabled { opacity: .6; }
+  .show-actions { display: flex; gap: 8px; flex-shrink: 0; }
+  .details-error { padding: 8px 14px 0; text-align: center; font-size: 13px; flex-shrink: 0; }
   .control.wide { min-width: 96px; }
   /* Definite tracks let the photo's percentage max sizes resolve against the stage instead of growing an auto row. */
   .stage { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; padding: 0 8px; overflow: hidden; touch-action: pan-y pinch-zoom; }
