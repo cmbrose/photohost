@@ -9,13 +9,16 @@ shift 3
 
 # Keep in sync with the image names in PhotoHostVerify.ps1 (test_deploy_verify checks this).
 python_image=photohost-duplicate-eval-test:latest
+compiler_image=node:22@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb
 browser_image=photohost-contribution-browser:latest
 root=/srv/photohost/verified
 mkdir -p "$root/.locks"
 find "$root" -mindepth 2 -maxdepth 2 -name '*.json' -mtime +30 -delete
+run=${PHOTOHOST_WINDOW_JOB_ID:-$$}
+[[ $run =~ ^[0-9a-f]{32}$ || $run == "$$" ]] || { echo 'Invalid verification job identity' >&2; exit 1; }
 work=$(mktemp -d /tmp/photohost-verify.XXXXXXXX)
 cleanup() {
-    docker ps -q --filter "name=photohost-verify-$$-" | xargs -r docker rm -f >/dev/null 2>&1
+    docker ps -q --filter "name=photohost-verify-$run-" | xargs -r docker rm -f >/dev/null 2>&1
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -50,11 +53,19 @@ count_passed() {
 run_python() {
     local n=${PHOTOHOST_PYTHON_SHARDS:-4} i failed=0
     local -a pids=() logs=()
+    mkdir -p "$work/native"
+    # Compile this committed export, never an externally supplied binary. Missing tools fail closed.
+    docker run --rm --pull=never --name "photohost-verify-$run-compiler" --network none --cpus 1 --memory 512m \
+        -v "$work/src:/source:ro" -v "$work/native:/native" -w /native --entrypoint sh "$compiler_image" \
+        -c 'set -eu; mkdir -p compiler; export TMPDIR=/native/compiler; sh /source/deploy/build-schema-preflight.sh /native/check; /native/check --self-test' \
+        > "$work/compiler.log" 2>&1 ||
+        { show_failure python "native schema checker build" "$work/compiler.log"; return 1; }
     for ((i = 0; i < n; i++)); do
         cp -a "$work/src" "$work/py$i"
         logs[i]=$work/py$i.log
-        docker run --rm --name "photohost-verify-$$-py$i" --network none --cpus 2 --memory 3g --cpu-shares 256 \
-            -v "$work/py$i:/code" -w /code -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/code/deploy \
+        docker run --rm --name "photohost-verify-$run-py$i" --network none --cpus 2 --memory 3g --cpu-shares 256 \
+            -v "$work/py$i:/code" -v "$work/native:/native:ro" -w /code -e PYTHONDONTWRITEBYTECODE=1 -e PYTHONPATH=/code/deploy \
+            -e PHOTOHOST_SCHEMA_PREFLIGHT_TEST_BINARY=/native/check \
             -e "PHOTOHOST_SHARD=$i/$n" "$python_image" \
             python -m pytest -o addopts= -q -p no:cacheprovider -p pytest_shard > "${logs[i]}" 2>&1 &
         pids[i]=$!
@@ -70,7 +81,7 @@ run_python() {
 run_changelog() {
     local log=$work/changelog.log
     cp -a "$work/src" "$work/changelog"
-    docker run --rm --name "photohost-verify-$$-changelog" --network none --cpus 1 --memory 1g \
+    docker run --rm --name "photohost-verify-$run-changelog" --network none --cpus 1 --memory 1g \
         -v "$work/changelog:/code" -w /code -e PYTHONDONTWRITEBYTECODE=1 "$python_image" \
         python -m pytest -o addopts= -q -p no:cacheprovider api/tests/test_changelog.py > "$log" 2>&1 ||
         { show_failure changelog tests "$log"; return 1; }
@@ -89,7 +100,7 @@ ensure_node_modules() {
             rm -rf "$dir.tmp"
             mkdir -p "$dir.tmp"
             cp "$frontend/package.json" "$frontend/package-lock.json" "$frontend/.npmrc" "$dir.tmp/"
-            docker run --rm --name "photohost-verify-$$-npm" -v "$dir.tmp:/w" -w /w "$browser_image" \
+            docker run --rm --name "photohost-verify-$run-npm" -v "$dir.tmp:/w" -w /w "$browser_image" \
                 bash -lc 'npm ci --no-audit --no-fund' >&2 || return 1
             rm -rf "$dir"
             mv "$dir.tmp" "$dir"
@@ -107,17 +118,17 @@ run_browser() {
     cp -a "$work/src" "$work/check"
     cp -a "$nm" "$work/web/api/frontend/node_modules"
     cp -a "$nm" "$work/check/api/frontend/node_modules"
-    docker run "${web[@]}" --name "photohost-verify-$$-check" --cpus 1 \
+    docker run "${web[@]}" --name "photohost-verify-$run-check" --cpus 1 \
         -v "$work/check:/work" "$browser_image" \
-        bash -lc 'node --test /work/.github/extensions/health-incidents/bridge.test.mjs /work/.github/extensions/suggestion-router/bridge.test.mjs && npm run check' > "$work/check.log" 2>&1 &
+        bash -lc 'node --experimental-vm-modules --test /work/.github/extensions/health-incidents/bridge.test.mjs /work/.github/extensions/suggestion-router/bridge.test.mjs /work/deploy/bridge-admission.test.mjs && npm run check' > "$work/check.log" 2>&1 &
     check_pid=$!
-    docker run "${web[@]}" --name "photohost-verify-$$-build" --cpus 2 \
+    docker run "${web[@]}" --name "photohost-verify-$run-build" --cpus 2 \
         -v "$work/web:/work" "$browser_image" \
         bash -lc 'npm run build' > "$work/build.log" 2>&1 || { show_failure browser build "$work/build.log"; return 1; }
     for ((i = 0; i < n; i++)); do
         cp -a "$work/web" "$work/web$i"
         logs[i]=$work/web$i.log
-        docker run "${web[@]}" --name "photohost-verify-$$-web$i" --cpus 2 \
+        docker run "${web[@]}" --name "photohost-verify-$run-web$i" --cpus 2 \
             -v "$work/web$i:/work" "$browser_image" \
             bash -lc "npx playwright test --fully-parallel --shard=$((i + 1))/$n --output /tmp/results --reporter=line" > "${logs[i]}" 2>&1 &
         pids[i]=$!

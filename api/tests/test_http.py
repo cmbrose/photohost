@@ -1,9 +1,13 @@
 import hashlib
 import io
 import json
+import logging
 import os
+import re
 import sqlite3
 import struct
+import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -18,6 +22,9 @@ from api.search import ModelUnavailable
 from contracts import connect, original_path, thumbnail_path, transaction, utcnow
 from contracts.constants import FACE_VERSION
 from contracts.migrate import migrate
+
+
+PHOTO_SORTS = ["date", "date_asc", "added", "added_asc", "updated", "recently_labeled"]
 
 
 @pytest.fixture
@@ -205,6 +212,7 @@ def test_exact_place_filters_and_incomplete_locations(client, library):
         (9, "", "Illinois", "Springfield"),
         (10, "United States", "Illinois", "Chicago"),
         (11, None, None, None),
+        (12, None, "", "Paris"),
     ]
     for pid, country, region, city in locations:
         if pid > 5:
@@ -226,9 +234,20 @@ def test_exact_place_filters_and_incomplete_locations(client, library):
     assert matching_ids(**us_illinois, city="", exact_place="true") == {2, 3}
     assert matching_ids(country="United States", city="Paris", exact_place="true") == {6, 7}
     assert matching_ids(region="Illinois", city="Springfield", exact_place="true") == {8, 9}
+    assert matching_ids(country="United States", exact_region="true") == {6, 7}
+    assert matching_ids(region="Illinois", exact_region="true") == {8, 9}
+    assert matching_ids(exact_region="true") == {12}
     places = client.get("/photos/api/places").json()["items"]
-    assert sum(place["photo_count"] for place in places) == 8
+    assert sum(place["photo_count"] for place in places) == 9
     assert any(place["country"] is None and place["city"] == "Springfield" for place in places)
+    assert client.post("/photos/api/decisions", json={"photo_ids": [12], "decision": "junk"}).is_success
+
+    def has_city_only(params):
+        return any(not p["country"] and not p["region"] and p["city"] == "Paris"
+                   for p in client.get("/photos/api/places", params=params).json()["items"])
+
+    assert not has_city_only({})
+    assert has_city_only({"include_junk": "true"})
 
 
 def test_bulk_decisions_are_atomic_logged_and_reversible(client, library):
@@ -617,22 +636,65 @@ def test_recently_labeled_uses_current_person_and_preserves_filters(client, libr
     assert [p["id"] for p in by_name["items"]] == [p["id"] for p in by_id["items"]]
     assert by_name["people"] == [{"id": a, "name": "A"}] and by_name["text"] == ""
     for result in (by_id, by_name):
-        assert (result["sort"], result["sorts"]) == ("recently_labeled", ["date", "recently_labeled"])
+        assert (result["sort"], result["sorts"]) == ("recently_labeled", PHOTO_SORTS)
     dated = client.get("/photos/api/search", params={"q": "@A"}).json()
-    assert (dated["sort"], dated["sorts"]) == ("date", ["date", "recently_labeled"])
-    assert client.get("/photos/api/photos").json()["sorts"] == ["date"]
-    assert client.get("/photos/api/search", params={"q": "@A beach", "sort": "recently_labeled"}).status_code == 422
+    assert (dated["sort"], dated["sorts"]) == ("date", PHOTO_SORTS)
+    assert client.get("/photos/api/photos").json()["sorts"] == PHOTO_SORTS
+    mixed = client.get("/photos/api/search", params={"q": "@A beach", "sort": "recently_labeled"}).json()
+    assert mixed["sorts"] == ["relevance", *PHOTO_SORTS]
+    assert mixed["items"][0]["id"] == 3
     b = client.post("/photos/api/people/clusters/2", json={"name": "B"}).json()["id"]
-    assert client.get("/photos/api/search", params={"q": "@A @B"}).json()["sorts"] == ["date"]
-    assert client.get("/photos/api/search", params={"q": "@A @B", "sort": "recently_labeled"}).status_code == 422
-    assert client.get("/photos/api/photos", params={"person_ids": [a, b], "sort": "recently_labeled"}).status_code == 422
+    assert client.post("/photos/api/photos/2/people", json={"person_id": b}).status_code == 201
+    with connect("migrate", library[0]) as db:
+        db.execute("UPDATE face_label_times SET labeled_at='2001-01-01T00:00:00.000Z' WHERE face_id=3")
+    for path, selectors in (("search", {"q": "@A @B"}), ("photos", {"person_ids": [a, b]})):
+        multi = client.get(f"/photos/api/{path}", params={**selectors, "sort": "recently_labeled"}).json()
+        assert multi["sorts"] == PHOTO_SORTS and [p["id"] for p in multi["items"]] == [2]
     assert client.get("/photos/api/photos", params={**params, "start_date": "2024-08-01"}).json()["total"] == 1
     assert client.get("/photos/api/photos", params={**params, "album_id": 99}).status_code == 404
-    assert client.get("/photos/api/photos?sort=recently_labeled").status_code == 422
+    assert client.get("/photos/api/photos?sort=recently_labeled").json()["items"][0]["id"] == 2
     assert client.get(f"/photos/api/photos?person_id={a}&sort=invalid").status_code == 422
     # A corrected label leaves the old person's results, even though its timestamp is retained.
     assert client.patch("/photos/api/faces/3/label", json={"person_id": None, "picker_prior_person_id": a}).status_code == 200
     assert [p["id"] for p in client.get("/photos/api/photos", params=params).json()["items"]] == [1]
+
+
+def test_photo_sorts_distinguish_capture_import_album_and_review_order(client, library):
+    with connect("migrate", library[0]) as db:
+        db.execute("UPDATE photos SET taken_at_local='1999-05-01' WHERE id=1")
+        db.execute("UPDATE photos SET taken_at_local='2001-02-01' WHERE id=3")
+        db.execute("INSERT INTO albums VALUES (1,1,'Sorted',NULL,?)", (utcnow(),))
+        db.executemany("INSERT INTO album_photos VALUES (1,?,?)", [(2, 0), (1, 1), (3, 2)])
+        db.execute("UPDATE photos SET library_updated_at='2000-01-01T00:00:00.000Z'")
+    assert client.post("/photos/api/decisions", json={"photo_ids": [3], "decision": "junk"}).is_success
+    assert client.post("/photos/api/decisions", json={"photo_ids": [3], "decision": "cleared"}).is_success
+    for endpoint, extra in (("photos", {}), ("search", {"q": "beach"})):
+        for sort, expected in (("date", [2, 3, 1]), ("date_asc", [1, 3, 2]), ("added", [1, 3, 2]),
+                               ("added_asc", [2, 3, 1]), ("updated", [3, 2, 1]), ("album", [2, 1, 3])):
+            found = []
+            for offset in range(3):
+                result = client.get(f"/photos/api/{endpoint}", params={
+                    **extra, "album_id": 1, "sort": sort, "limit": 1, "offset": offset,
+                }).json()
+                assert result["total"] == 3 and result["sort"] == sort
+                found.append(result["items"][0]["id"])
+            assert found == expected
+    assert client.get("/photos/api/photos", params={"album_id": 1}).json()["sort"] == "album"
+    assert client.get("/photos/api/photos?sort=album").status_code == 422
+    assert client.get("/photos/api/photos?sort=relevance").status_code == 422
+
+
+def test_text_sort_reranks_best_matches_before_paging(client, monkeypatch):
+    import api.app as app_module
+    # All three active vectors tie: primary-key ordering picks 1 and 2, never 3.
+    monkeypatch.setattr(app_module, "SORTED_TEXT_MATCHES", 2)
+    for cap in (4096, 1):
+        monkeypatch.setattr(app_module, "VEC_KNN_MAX", cap)
+        params = {"q": "beach", "sort": "date_asc", "limit": 1}
+        pages = [client.get("/photos/api/search", params={**params, "offset": i}).json() for i in range(3)]
+        assert [p["id"] for page in pages for p in page["items"]] == [2, 1]
+        assert all(page["total"] == 2 and page["match_pool_limited"] for page in pages)
+    assert client.get("/photos/api/search?q=beach").json()["total"] == 3
 
 
 def test_face_feedback_distinguishes_picker_from_legacy_and_links_only_actual_matches(client, library):
@@ -685,7 +747,7 @@ def queue_client(library):
         client.close()
 
 
-def test_face_check_lookahead_yields_to_an_answer_and_resumes_unseen_assignments(queue_client, library, monkeypatch):
+def test_face_check_lookahead_yields_to_an_answer_and_resumes_unseen_assignments(queue_client, library, monkeypatch, caplog):
     client = queue_client
     client.post("/photos/api/people/clusters/1", json={"name": "A"}).raise_for_status()
     with connect("migrate", library[0]) as db:
@@ -694,6 +756,8 @@ def test_face_check_lookahead_yields_to_an_answer_and_resumes_unseen_assignments
     ids = lambda result: [i["face_id"] for i in result["items"]]
     held = ids(client.post(base + "/queue", json={"limit": 2}).json())
     assert client.post(base + "/queue", json={"in_hand": [99]}).status_code == 422
+    caplog.set_level(logging.INFO, logger="api.app")
+    caplog.clear()
 
     def concurrent_answer(root):
         response = client.post(base + "/events", json={"event": "skipped", "surface": "page", "face_id": held[0]})
@@ -704,16 +768,152 @@ def test_face_check_lookahead_yields_to_an_answer_and_resumes_unseen_assignments
         m.setattr("api.app.load_face_priority", concurrent_answer)
         refused = client.post(base + "/queue", json={"in_hand": held, "limit": 2})
         assert refused.status_code == 412 and "No new batch was saved" in refused.json()["detail"]
+    assert not any(message.startswith("Face check queue ") for message in caplog.messages)
     with connect("api", library[0]) as db:
         assert db.execute("SELECT count(*) FROM face_check_events WHERE event='assigned'").fetchone()[0] == 2
     result = client.post(base + "/queue", json={"in_hand": held, "limit": 2})
     result.raise_for_status()
     more = result.json()
     assert more["eligible"] == 4 and len(more["items"]) == 2 and not set(held).intersection(ids(more))
+    assert not any(message.startswith("Face check queue ") for message in caplog.messages)
     assert set(ids(client.post(base + "/queue", json={"limit": 3}).json())) == {held[1], *ids(more)}
     with connect("api", library[0]) as db:
         assert [tuple(r) for r in db.execute("SELECT event,count(*) FROM face_check_events GROUP BY event ORDER BY event")] == [
             ("assigned", 4), ("skipped", 1)]
+
+
+@pytest.mark.parametrize("when", ["during_selection", "before_assignment"])
+def test_face_check_selection_retries_after_a_concurrent_answer(queue_client, library, monkeypatch, when, caplog):
+    import contextlib
+    import api.app as app_module
+
+    client = queue_client
+    client.post("/photos/api/people/clusters/1", json={"name": "A"}).raise_for_status()
+    with connect("migrate", library[0]) as db:
+        db.executemany("INSERT INTO faces VALUES (?,1,.1,.1,.2,.2,.99,1,'test')", [(i,) for i in range(9, 15)])
+    base = "/photos/api/face-check"
+    first = client.post(base + "/queue", json={"limit": 2}).json()["items"]
+    caplog.set_level(logging.INFO, logger="api.app")
+    caplog.clear()
+    calls = []
+    answered = False
+
+    def concurrent_answer(root):
+        nonlocal answered
+        calls.append(root)
+        if when == "during_selection" and not answered:
+            answered = True
+            client.post(base + "/events", json={
+                "event": "skipped", "surface": "page", "face_id": first[0]["face_id"]}).raise_for_status()
+        return set()
+
+    original = app_module.transaction
+
+    @contextlib.contextmanager
+    def before_assignment(db):
+        nonlocal answered
+        if not answered:
+            answered = True
+            client.post(base + "/events", json={
+                "event": "skipped", "surface": "page", "face_id": first[0]["face_id"]}).raise_for_status()
+        with original(db):
+            yield
+
+    monkeypatch.setattr("api.app.load_face_priority", concurrent_answer)
+    if when == "before_assignment":
+        monkeypatch.setattr(app_module, "transaction", before_assignment)
+    result = client.post(base + "/queue", json={"limit": 2})
+    result.raise_for_status()
+    ids = {item["face_id"] for item in result.json()["items"]}
+    assert len(calls) == 2
+    diagnostics = [message for message in caplog.messages if message.startswith("Face check queue ")]
+    assert len(diagnostics) == 1
+    assert re.fullmatch(r"Face check queue mode=optimistic attempts=2 selection_s=\d+\.\d{3} "
+                       r"transaction_s=\d+\.\d{3} total_s=\d+\.\d{3}", diagnostics[0])
+    assert first[0]["face_id"] not in ids and first[1]["face_id"] in ids
+    with connect("api", library[0]) as db:
+        assert db.execute("SELECT count(*) FROM face_check_events WHERE event='assigned'").fetchone()[0] == 3
+
+
+def test_face_check_selection_falls_back_after_every_optimistic_attempt_is_invalidated(queue_client, library, monkeypatch, caplog):
+    client = queue_client
+    client.post("/photos/api/people/clusters/1", json={"name": "A"}).raise_for_status()
+    with connect("migrate", library[0]) as db:
+        db.executemany("INSERT INTO faces VALUES (?,1,.1,.1,.2,.2,.99,1,'test')", [(i,) for i in range(9, 15)])
+        before = db.execute("SELECT count(*) FROM face_check_events WHERE event='assigned'").fetchone()[0]
+    calls = []
+
+    def concurrent_setting(root):
+        calls.append(root)
+        if len(calls) <= 2:
+            client.put("/photos/api/settings", json={"values": {
+                "feedback.face_check_targeted_v1": len(calls) % 2 == 0}}).raise_for_status()
+        else:
+            with connect("migrate", library[0]) as writer:
+                writer.execute("PRAGMA busy_timeout=0")
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    writer.execute("BEGIN IMMEDIATE")
+        return set()
+
+    monkeypatch.setattr("api.app.load_face_priority", concurrent_setting)
+    caplog.set_level(logging.INFO, logger="api.app")
+    caplog.clear()
+    response = client.post("/photos/api/face-check/queue", json={"limit": 2})
+    response.raise_for_status()
+    ids = {item["face_id"] for item in response.json()["items"]}
+    assert len(ids) == 2
+    assert len(calls) == 3
+    diagnostics = [message for message in caplog.messages if message.startswith("Face check queue ")]
+    assert len(diagnostics) == 1
+    assert re.fullmatch(r"Face check queue mode=locked attempts=3 selection_s=\d+\.\d{3} "
+                       r"transaction_s=\d+\.\d{3} total_s=\d+\.\d{3}", diagnostics[0])
+    with connect("api", library[0]) as db:
+        assigned = [r[0] for r in db.execute("SELECT face_id FROM face_check_events WHERE event='assigned'")]
+        assert len(assigned) == before + 2 and set(assigned) == ids
+
+
+def test_face_check_ordinary_diagnostic_is_emitted_only_after_commit(queue_client, library, monkeypatch, caplog):
+    import contextlib
+    import api.app as app_module
+
+    queue_client.post("/photos/api/people/clusters/1", json={"name": "Private name"}).raise_for_status()
+    with connect("migrate", library[0]) as db:
+        db.execute("INSERT INTO faces VALUES (9,1,.1,.1,.2,.2,.99,1,'test')")
+    caplog.set_level(logging.INFO, logger="api.app")
+    caplog.clear()
+    original = app_module.transaction
+
+    @contextlib.contextmanager
+    def check_commit(db):
+        with original(db):
+            yield
+            assert not any(message.startswith("Face check queue ") for message in caplog.messages)
+
+    monkeypatch.setattr(app_module, "transaction", check_commit)
+    result = queue_client.post("/photos/api/face-check/queue", json={"limit": 2})
+    result.raise_for_status()
+    diagnostics = [message for message in caplog.messages if message.startswith("Face check queue ")]
+    assert len(diagnostics) == 1
+    assert re.fullmatch(r"Face check queue mode=optimistic attempts=1 selection_s=\d+\.\d{3} "
+                       r"transaction_s=\d+\.\d{3} total_s=\d+\.\d{3}", diagnostics[0])
+    with connect("api", library[0]) as db:
+        assert db.execute("SELECT count(*) FROM face_check_events WHERE event='assigned'").fetchone()[0] == 1
+
+
+def test_api_entrypoint_emits_application_info_without_enabling_library_info():
+    result = subprocess.run([sys.executable, "-c", """
+import logging.config
+import runpy
+import uvicorn
+def configure(*args, **kwargs):
+    logging.config.dictConfig(kwargs["log_config"])
+uvicorn.run = configure
+runpy.run_module("api", run_name="__main__")
+logging.getLogger("api.app").info("Face check queue diagnostic")
+logging.getLogger("httpx").info("private library request")
+"""], capture_output=True, text=True, check=True)
+    assert "Face check queue diagnostic" in result.stderr
+    assert "private library request" not in result.stderr + result.stdout
 
 
 def test_face_check_samples_only_automatic_assignments_and_records_each_step(client, library):
@@ -991,6 +1191,7 @@ def test_face_check_large_pool_fetches_vectors_in_bounded_id_order(client, libra
     client.post("/photos/api/people/clusters/2", json={"name": "B"})
     pool = list(range(9, 9 + pool_size))
     with connect("migrate", library[0]) as db:
+        db.execute("BEGIN")
         db.execute("DELETE FROM vec_faces WHERE face_id=3")
         db.execute("INSERT INTO vec_faces VALUES (3,?)", (vector(1),))
         db.execute("UPDATE faces SET model_version=? WHERE id IN (1,2,3)", (FACE_VERSION,))
@@ -1030,6 +1231,13 @@ def test_face_check_large_pool_fetches_vectors_in_bounded_id_order(client, libra
 
         def __getattr__(self, name):
             return getattr(self.db, name)
+
+        def __enter__(self):
+            self.db.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.db.__exit__(*args)
 
         def execute(self, sql, *args):
             if sql.startswith("SELECT f.id,v.embedding FROM faces"):
@@ -1152,6 +1360,51 @@ def test_startup_prewarm_fills_face_check_margins_without_changing_picks(client,
     assert cache["owner"] is None and not cache["scores"] and not lock.locked()
 
 
+@pytest.mark.parametrize("enabled", [True, False])
+def test_production_default_path_face_prewarm_before_slot_readiness(client, library, monkeypatch, tmp_path, enabled):
+    import contextlib
+    import inspect
+    import api.app as app_module
+
+    client.post("/photos/api/people/clusters/1", json={"name": "A"})
+    with connect("migrate", library[0]) as db:
+        db.execute("UPDATE faces SET model_version=?", (FACE_VERSION,))
+        embedding = db.execute("SELECT embedding FROM vec_faces WHERE face_id=1").fetchone()[0]
+        for face in range(9, 19):
+            db.execute("INSERT INTO faces VALUES (?,1,.1,.1,.2,.2,.99,1,?)", (face, FACE_VERSION))
+            db.execute("INSERT INTO vec_faces VALUES (?,?)", (face, embedding))
+    assert client.post("/photos/api/face-check/queue", json={"limit": 1}).status_code == 200
+    root = tmp_path / "production"
+    (root / "db").mkdir(parents=True)
+    path = root / "db" / "photos.sqlite"
+    with contextlib.closing(connect("api", library[0])) as source, contextlib.closing(sqlite3.connect(path)) as target:
+        source.backup(target)
+    monkeypatch.setenv("PHOTOHOST_ROOT", str(root))
+    monkeypatch.setenv("PHOTOHOST_SLOT", "test-prewarm")
+    monkeypatch.setenv("PHOTOHOST_TEXT_PREWARM", "0")
+    monkeypatch.setenv("PHOTOHOST_FACE_CHECK_PREWARM", "1" if enabled else "0")
+    app = create_app()
+    assert app.state.db_path is None
+    queue = next(r.endpoint for r in app.routes if getattr(r, "path", "") == "/photos/api/face-check/queue")
+    nonlocals = inspect.getclosurevars(queue).nonlocals
+    margins = inspect.getclosurevars(nonlocals["face_check_picks"]).nonlocals["face_check_margins"]
+    cache = inspect.getclosurevars(margins).nonlocals["margin_cache"]
+    original = app_module.connect
+    sizes = []
+
+    def observe(*args, **kwargs):
+        sizes.append(kwargs.get("cache_size_kib"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(app_module, "connect", observe)
+    with TestClient(app):
+        assert bool(cache["scores"]) == enabled
+        assert not nonlocals["margin_lock"].locked()
+    assert sizes == ([65536] if enabled else [])
+    with connect("api", path) as db:
+        assert db.execute("SELECT count(*) FROM face_check_events WHERE event='assigned'").fetchone()[0] == 1
+
+
 def test_face_check_page_cache_is_scoped_to_queue_requests(client, monkeypatch):
     import api.app as app_module
 
@@ -1165,7 +1418,7 @@ def test_face_check_page_cache_is_scoped_to_queue_requests(client, monkeypatch):
 
     monkeypatch.setattr(app_module, "connect", observe)
     assert client.post("/photos/api/face-check/queue", json={"limit": 10}).status_code == 200
-    assert sizes == [-8192]
+    assert sizes == [-65536]
     sizes.clear()
     assert client.get("/photos/api/face-check").status_code == 200
     assert sizes == [-2000]
@@ -1338,10 +1591,13 @@ def test_invalid_priority_file_fails_explicitly_without_assigning_faces(client, 
         db.execute("INSERT INTO faces VALUES (9,1,.1,.1,.2,.2,.99,1,'test')")
     path = write_face_priority(library, [])
     path.write_text('{"version":1,"entries":[{"private":"must-not-be-displayed"}]}')
+    caplog.set_level(logging.INFO, logger="api.app")
+    caplog.clear()
     response = client.post("/photos/api/face-check/queue", json={})
     assert response.status_code == 503
     assert "private" not in response.text
     assert "Face review priority is unavailable or invalid" in caplog.text
+    assert not any(message.startswith("Face check queue ") for message in caplog.messages)
     with connect("api", library[0]) as db:
         assert db.execute("SELECT count(*) FROM face_check_events").fetchone()[0] == 0
 
@@ -1401,11 +1657,11 @@ def test_contributions_count_only_explicit_owner_reviews_and_never_assign(client
     assert client.get("/photos/api/contributions").json()["tasks"]["faces"] == 0
 
 
-@pytest.mark.parametrize("break_streak", ["targeted", "correction", "skip", "stale"])
+@pytest.mark.parametrize("break_streak", ["targeted", "correction", "skip", "stale", "pending_batch"])
 def test_contributions_prioritizes_triage_only_after_50_recent_bound_routine_confirmations(client, library, break_streak):
     a = client.post("/photos/api/people/clusters/1", json={"name": "A"}).json()["id"]
     with connect("migrate", library[0]) as db:
-        db.executemany("INSERT INTO faces VALUES (?,1,.1,.1,.2,.2,.99,1,'test')", [(i,) for i in range(10, 63)])
+        db.executemany("INSERT INTO faces VALUES (?,1,.1,.1,.2,.2,.99,1,'test')", [(i,) for i in range(10, 71)])
         def append(face, event, *, arm=None, response=None, owner=1, stale=False):
             db.execute("""INSERT INTO face_check_events
                 (study,owner_id,event,surface,face_id,sample_rank,prior_person_id,response,created_at,arm,selector)
@@ -1422,10 +1678,21 @@ def test_contributions_prioritizes_triage_only_after_50_recent_bound_routine_con
         assert recent() is None
         append(59, "assigned", arm="uniform")
         assert recent() is None
+        if break_streak == "pending_batch":
+            # The next batch can arrive before the last answer of the current one.
+            for face in range(60, 70):
+                append(face, "assigned", arm="uniform")
+            assert recent() is None  # The ten pending faces do not complete 49 answers.
         append(59, "response", response="yes")
         count = db.execute("SELECT count(*) FROM face_check_events").fetchone()[0]
         assert recent() == 50 and db.execute("SELECT count(*) FROM face_check_events").fetchone()[0] == count
+        if break_streak == "pending_batch":
+            append(70, "assigned", arm="uniform")
+            assert recent() is None
+            return
         append(60, "assigned", arm="low_margin" if break_streak == "targeted" else "uniform", stale=break_streak == "stale")
+        if break_streak in ("targeted", "stale"):
+            assert recent() is None
         if break_streak == "skip":
             append(60, "skipped")
         else:
@@ -2050,7 +2317,7 @@ def test_search_person_mentions_intersect_before_limit_and_skip_model(client, li
     # search response, title and sort choices as a mention search.
     by_id = client.get("/photos/api/search", params={"person_id": alex}).json()
     assert by_id["total"] == 2 and (by_id["text"], by_id["people"]) == ("", [{"id": alex, "name": "Alex Smith"}])
-    assert (by_id["sort"], by_id["sorts"]) == ("date", ["date", "recently_labeled"])
+    assert (by_id["sort"], by_id["sorts"]) == ("date", PHOTO_SORTS)
     recent = client.get("/photos/api/search", params={"person_id": alex, "sort": "recently_labeled"}).json()
     assert recent["sort"] == "recently_labeled" and recent["total"] == 2
     assert client.get("/photos/api/search", params={"person_id": 99}).status_code == 404
@@ -2153,6 +2420,68 @@ def test_text_search_knn_pages_match_a_full_ordered_scan(client, library, monkey
             assert pages([("country", "Peru")], limit) == (len(expected["Peru"]), expected["Peru"])
         # Full vector scans are only the fallback past the KNN cap.
         assert bool(scans) == (cap == 7)
+
+
+def test_disconnect_info_uses_route_template_not_private_path(client, caplog):
+    from fastapi import Request
+
+    @client.app.get("/photos/api/test-disconnect/{private_id}")
+    def interrupted(request: Request, private_id: str):
+        request.state.client_gone = True
+        raise sqlite3.OperationalError("interrupted")
+
+    client.app.router.routes.insert(0, client.app.router.routes.pop())
+    with caplog.at_level(logging.INFO, logger="api.app"):
+        assert client.get("/photos/api/test-disconnect/private-identifier").status_code == 499
+    messages = "\n".join(record.getMessage() for record in caplog.records if record.name == "api.app")
+    assert "GET /photos/api/test-disconnect/{private_id}" in messages
+    assert "private-identifier" not in messages
+
+
+@pytest.mark.parametrize("message", ["chunks iter error", "could not open vectors blob for chunk 1"])
+@pytest.mark.parametrize("reason", ["disconnect", "deadline", "none"])
+def test_vec_interrupt_wrappers_require_a_recorded_cancellation(client, message, reason, caplog):
+    from fastapi import Request
+    from api.app import ReadBudget
+
+    @client.app.get("/photos/api/test-vec-cancellation")
+    def failed(request: Request):
+        if reason == "disconnect":
+            request.state.client_gone = True
+        elif reason == "deadline":
+            request.state.read_budget = ReadBudget(-1)
+            assert request.state.read_budget()
+        exc = sqlite3.OperationalError(message)
+        exc.sqlite_errorcode = sqlite3.SQLITE_ERROR
+        raise exc
+
+    client.app.router.routes.insert(0, client.app.router.routes.pop())
+    with caplog.at_level(logging.INFO, logger="api.app"):
+        if reason == "none":
+            with pytest.raises(sqlite3.OperationalError, match=message):
+                client.get("/photos/api/test-vec-cancellation")
+        else:
+            response = client.get("/photos/api/test-vec-cancellation")
+            assert response.status_code == (499 if reason == "disconnect" else 503)
+            assert response.headers["cache-control"] == "no-store"
+            assert f"SQLite vector read stopped after cancellation: {message}" in caplog.text
+            if reason == "deadline":
+                assert response.json()["detail"] == "Stopped after 30 s. Narrow the filters and retry."
+
+
+def test_cancelled_request_does_not_hide_other_sqlite_errors(client):
+    from fastapi import Request
+
+    @client.app.get("/photos/api/test-unrelated-error")
+    def failed(request: Request):
+        request.state.client_gone = True
+        exc = sqlite3.OperationalError("database is locked")
+        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+        raise exc
+
+    client.app.router.routes.insert(0, client.app.router.routes.pop())
+    with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+        client.get("/photos/api/test-unrelated-error")
 
 
 def test_reads_past_the_query_budget_are_stopped(client, library):

@@ -6,6 +6,7 @@
   export let faces;
   export let tagged = [];
   export let photoId;
+  export let photoFaceToken = null;
   export let api;
   export let onchanged = () => {};
   const ADD = 'add';
@@ -23,6 +24,14 @@
   $: visibleTags = tagged.filter(person => !faces.some(face => face.person_id === person.person_id));
   $: matches = people.filter(person => person.name.toLowerCase().includes(query.trim().toLowerCase())
     && (editing !== ADD || !present.has(person.person_id)));
+  $: if (editing !== null && editing !== ADD && loaded) fitPicker(editing);
+
+  async function fitPicker(target) {
+    await tick();
+    if (editing === target && panel?.isConnected && window.matchMedia('(max-width: 760px)').matches) {
+      panel.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
 
   function faceName(face) {
     return face.name || (face.person_id ? `Unnamed person ${face.person_id}` : 'Unknown');
@@ -60,9 +69,9 @@
     busy = true;
     error = '';
     try {
-      await request();
-      saved = message;
-      onchanged({ faces, tagged });
+      const detail = await request();
+      saved = detail ? `${message}. ${detail}` : message;
+      onchanged({ faces, tagged, photoFaceToken });
       if (editing !== null) close();
     } catch (e) {
       error = e.message;
@@ -77,11 +86,15 @@
 
   function assign(face, person) {
     return save(async () => {
-      const updated = await api(`/faces/${face.id}/label`, {
-        method: 'PATCH', body: { person_id: person?.person_id ?? null, picker_prior_person_id: face.person_id ?? null },
+      const { photo_context_changed, other_faces_confirmed, ...updated } = await api(`/faces/${face.id}/label`, {
+        method: 'PATCH', body: { person_id: person?.person_id ?? null, picker_prior_person_id: face.person_id ?? null,
+          ...(photoFaceToken ? { photo_face_token: photoFaceToken } : {}) },
       });
       faces = faces.map(item => item.id === face.id ? { ...item, ...updated } : item);
+      photoFaceToken = null;
       remember(person);
+      if (photo_context_changed) return 'The photo changed. Only this face was saved; reopen the photo to review the others.';
+      if (other_faces_confirmed) return `${other_faces_confirmed} other face${other_faces_confirmed === 1 ? '' : 's'} confirmed. You can still change any face.`;
     }, `Saved: ${person?.name || 'Unknown'}`);
   }
 
@@ -125,7 +138,7 @@
 {/snippet}
 
 <div class="face-labels">
-  {#if faces.length}<p class="hint">Tap a face to change who it is.</p>
+  {#if faces.length}<p class="hint">Tap a face to change who it is.{#if photoFaceToken} Saving a face also confirms the other automatic names and Unknowns shown here. You can still change them.{/if}</p>
   {:else if !tagged.length}<p class="hint">No faces detected yet.</p>{/if}
   {#each faces as face (face.id)}
     <div class="face-entry">

@@ -8,7 +8,9 @@ content-addressed storage. Original OneDrive files are never modified.
 ## Deployment overview
 
 PhotoHost runs in a dedicated `photohost` WSL2 distro and starts explicitly;
-the deployment helpers do not install a startup task. Local access is at
+the deployment helpers do not install a startup task. The owner can opt in to
+[automatic start after a Windows reboot](#automatic-start-after-a-windows-reboot).
+Local access is at
 `http://localhost/photos`. LAN forwarding, OneDrive sign-in, SigLIP and
 GeoNames provisioning require per-installation setup. Keep installation
 addresses, hardware inventories and operational evidence outside the repository.
@@ -21,8 +23,12 @@ not the production hosting environment; neither is committed.
 
 Clicking a named person on People opens the same page as searching `@"Name"`;
 if two people share that name, it opens that search page for the selected
-person (`#search?person_id=N`). The server reports which sorts each result
-offers, so every route to a person's photos always matches.
+person (`#search?person_id=N`). Every photo grid offers date taken and date
+added (newest or oldest first), **Last updated**, and **Recently labeled**.
+Date taken uses the import date when capture time is unknown. Last updated
+includes keep, junk, clear, triage, original status, face and category reviews,
+manual person tags, album membership, and changes to displayed photo metadata.
+Older edits without a recorded time cannot be reconstructed.
 On a person's page, **Sort → Recently labeled** puts the latest assignments and
 confirmations first, including Is-this matches, Face check answers, bulk naming,
 merges, splits, automatic assignments, and manual photo tags. Open a photo and
@@ -51,7 +57,8 @@ times are retained; historical assignments without a recorded time sort last.
    register a public-client Entra application supporting personal Microsoft
    accounts, enable device flows, and add delegated `Files.Read.All` and
    `offline_access`. Set `PHOTOHOST_CLIENT_ID`; no client secret is needed.
-4. Start explicitly (no startup task is installed):
+4. Start explicitly (nothing starts it for you unless you opt in to
+   [automatic start](#automatic-start-after-a-windows-reboot)):
 
    ```powershell
    .\deploy\Start-PhotoHost.ps1
@@ -91,6 +98,16 @@ times are retained; historical assignments without a recorded time sort last.
    `docker compose run --rm --no-deps worker python -m worker --device cuda --retry-failed --once`
    before starting it again. The store lock deliberately prevents concurrent
    workers. Normal processing/search has no network path.
+
+   When Docker is not running yet, `start.sh` launches it in a session of its
+   own. A daemon left in the `wsl.exe` session that started it is hung up when
+   that session closes: it keeps the containers, but its `docker-proxy`
+   processes die, so the published port refuses connections even though the
+   readiness checks made during the start passed. After `start.sh` returns,
+   `Start-PhotoHost.ps1` therefore asks the web container's published port for
+   `/photos/api/health` from a new session and fails if it does not answer.
+   The remedy is to restart the web container while holding
+   `/srv/photohost/deploy.lock`; it does not need a redeploy.
 5. To expose `http://localhost/photos` and `http://<PC-LAN-IP>/photos` in default
    WSL NAT mode, run the narrowly scoped rule helper from **elevated** PowerShell:
 
@@ -109,7 +126,9 @@ times are retained; historical assignments without a recorded time sort last.
    `Host` header is in that list (DNS-rebinding defense), so add any other name
    you browse with (for example a PC name) there too.
    Do not add a router forward. Reconfigure the app's proxies if its NAT IP
-   changes after a WSL restart. For existing mirrored mode, do not change the
+   changes after a WSL restart using the owner-only manual forwarding procedure
+   below; the startup task warns about stale rules but does not change them.
+   For existing mirrored mode, do not change the
    global mode; use an equivalent app-specific private-subnet firewall rule.
 6. Open Settings/Sources, complete the device-code sign-in, and choose folders.
    Folders others shared with you are available under **Shared with me**, as
@@ -122,6 +141,254 @@ times are retained; historical assignments without a recorded time sort last.
 Stop just the app using `.\deploy\Stop-PhotoHost.ps1`. This does not shut down
 other WSL workloads. Stopping and each deploy first archive container logs to
 `/srv/photohost/logs/containers` (see `api/README.md`, Request timing logs).
+`-KeepIngress` stops only the application and its workers and leaves the ingress
+(and Tailscale) running so people see the maintenance page; finish with
+`.\deploy\Start-PhotoHost.ps1 -Maintenance`.
+
+### Automatic start after a Windows reboot
+
+Nothing restarts the app after a Windows reboot unless you opt in. The WSL VM is
+gone after a reboot, so the distro, Docker, the originals volume and the LAN
+forwarding all have to come back. The opt-in is **one non-elevated scheduled task**
+for your own Windows account. LAN forwarding remains manual. Registration is an
+owner action, not part of deployment. It is not a SYSTEM task (WSL distros are
+per-user, so SYSTEM cannot see `photohost`), and changes no global Windows or WSL
+setting: no `.wslconfig`, `wsl.conf` or
+systemd, no other distro, no firewall rule and no new forwarding rule. While the
+task runs, the WSL VM stays up instead of idling out.
+
+| Task | Runs as | Triggers | Does |
+|---|---|---|---|
+| `PhotoHost startup` | you, **not elevated**, no time limit | Windows startup (after 1 minute) and your logon | `Start-PhotoHostOnBoot.ps1`: starts the distro, resumes the deployed release, then stays resident so its `wsl.exe` client keeps WSL from idling out |
+
+No elevated process executes WSL or code obtained from WSL. The distro is
+user-controlled: validating its output after executing a command there is not a
+privilege boundary. `Register-PhotoHostStartup.ps1 -PrepareTo` exports the
+deployed Windows helpers as data from a **normal** PowerShell. The elevated
+installer copies that bundle to `$env:ProgramData\PhotoHost\startup` (admin-only
+write access), without executing it, and registers only a **Limited** task.
+Bundle hashes detect inconsistent copies, not trusted code. Keep the bundle
+private, review it, and register using the owner-reviewed Windows checkout.
+An elevated distro launch would also put Docker in a different mount namespace.
+
+A Startup-folder shortcut only runs at logon, with less control of retries and
+lifetime. WSL's `wsl.conf` boot command or systemd can start Linux services only
+after something launches the distro, cannot handle the Windows-side volume lookup
+or forwarding, and do not replace an attached WSL client for keep-alive. Neither
+is configured here. Other distros' configuration and services are untouched.
+
+**What a boot does.** It only resumes what is already deployed. It never syncs,
+builds, migrates, recreates containers or switches the API slot (only
+`Start-PhotoHost.ps1` does), and `deploy/boot.sh` holds `deploy.lock` for the
+whole run.
+
+1. Starts the distro and holds it awake.
+2. With external originals storage, resolves the pinned volume with
+   `Get-PhotoHostOriginalsPath` (`PhotoHostStorage.ps1`; it waits up to five
+   minutes for the volume) and passes its path to `deploy/boot.sh`.
+   `ensure_originals_storage` mounts it and checks its marker **before** Docker
+   starts. A failure prevents this boot path from starting Docker; already-running
+   processes are not stopped.
+3. `deploy/boot.sh` runs as root from the immutable release directory. It checks
+   the deploy lock, the deployed commit, `.env`, the maintenance latch and
+   `pending`, then takes the shared schema lock. **Before cold Docker can restore
+   anything**, a native SQLite checker reads the actual database, including its
+   WAL, and compares the applied migrations to this release. Missing, inconsistent
+   or newer/older migration state, a missing checker or a failed read refuses
+   startup. It never migrates or trusts a cached schema marker.
+4. Only after that check succeeds does it start `dockerd` in its own session if
+   needed. Docker restores the existing `unless-stopped` containers; a second
+   check through the deployed image precedes explicit retries. If Docker was
+   **already running**, refusal leaves it alone rather than claiming nothing
+   was running or attempting an automatic rollback.
+5. Warns if LAN forwarding is stale, then probes the published port from a fresh session and
+   `http://localhost/photos/api/health`.
+
+Before starting Docker it refuses `boot-hold`, a missing `deploy/boot.sh`, an
+interrupted maintenance latch, an interrupted start of the deployed release, or
+missing/ambiguous originals storage. A newer staged release is not deployed by
+boot. Missing or deliberately stopped containers are detected **after Docker
+starts**, unlike the cold schema barrier. Read `boot.log` and use `Start-PhotoHost.ps1`
+yourself (with `-Maintenance` when indicated).
+
+Normal deployment builds the checker inside the existing image build, verifies
+its host ABI with an in-memory self-test, and stages it under
+`/srv/photohost/run/schema-preflight/<commit>/check` with root-only write access.
+It reads the artifact from a never-started disposable container, then removes
+that container. No Python or sqlite3 CLI is installed on the distro, no package
+is installed at boot, and a missing/incompatible native SQLite library refuses
+the start. Schema migrations must continue to honor `schema.lock` and `deploy.lock`.
+
+**Register** only after main deploys the corrected startup implementation. Use
+`powershell.exe -NoProfile -ExecutionPolicy RemoteSigned` for these owner-run
+terminals (process-only policy, no machine policy change; managed policy can
+still refuse scripts). First, in a **normal** terminal in this repository, with
+PhotoHost already running:
+
+```powershell
+$bundle = Read-Host 'New private bundle folder on D: (must not already exist)'
+.\deploy\Register-PhotoHostStartup.ps1 -PrepareTo $bundle
+```
+
+Then open an **elevated** terminal in the same Windows account
+and repository. No WSL process is launched in this second phase:
+
+```powershell
+$bundle = Read-Host 'The bundle folder prepared above'
+.\deploy\Register-PhotoHostStartup.ps1 -PreparedScripts $bundle -WhatIf
+.\deploy\Register-PhotoHostStartup.ps1 -PreparedScripts $bundle
+```
+
+The password lets the task run before you log on. It goes only to Task
+Scheduler and is never saved by the script (for a Microsoft account, use the
+account password, not the PIN). `-AtLogonOnly` stores no password: the task then
+runs only while you are logged on, so the app returns after you log on.
+`-WhatIf` also lists each script as new, unchanged or updated against the
+prepared bundle. Registration, `-ScriptsOnly` and removal refuse a same-named
+foreign or modified task by checking the versioned ownership description, exact
+action, account SID, and Limited privilege level. They also refuse the retired
+`PhotoHost LAN refresh` task rather than replacing, starting or deleting it.
+Inspect conflicts manually; do not bypass these checks.
+
+After a deploy that changes the startup helpers or `PhotoHostStorage.ps1`,
+prepare a **new bundle in a normal terminal**, then in the elevated terminal run
+`.\deploy\Register-PhotoHostStartup.ps1 -PreparedScripts $bundle -ScriptsOnly`.
+Stop and start the `PhotoHost startup` task to switch the resident copy.
+Remove your prepared bundle after successful installation. A later Linux deploy
+is resolved from `deployed-commit` at boot; no boot operation syncs or deploys code.
+
+**Owner check** from a normal PowerShell before relying on it. These start the
+real Limited task without rebooting; agents must not run them:
+
+```powershell
+Start-ScheduledTask -TaskName 'PhotoHost startup'
+Get-ScheduledTaskInfo -TaskName 'PhotoHost startup'
+Get-Content "$env:ProgramData\PhotoHost\logs\boot.log" -Tail 50
+wsl -l -v
+curl.exe -fsS http://localhost/photos/api/health
+```
+
+`/srv/photohost/logs/boot.log` in the distro has the script's own log. After a
+real restart also check that `http://localhost/photos/api/health` and the LAN
+address answer after any needed manual forwarding refresh, that originals are
+mounted, and that the first cold-start dockerd has its own session:
+`wsl -d photohost -u root --exec bash -c 'ps -o pid,sid,tty -p $(cat /srv/photohost/run/docker.pid)'`
+(PID equals SID, TTY is `?`). **Real reboot behavior remains unverified until
+the owner tests it**, including pre-logon WSL lifetime, localhost relay, volume
+availability and account-password acceptance.
+
+**Manual LAN refresh (owner only).** In a **normal** terminal, read the candidate
+NAT address with `wsl -d photohost --exec hostname -I`. Do not invoke WSL from
+the elevated terminal or pipe its output into an elevated command. In an
+elevated `powershell.exe -NoProfile`, inspect the Windows adapter addresses and
+existing rules using only the system's native netsh:
+
+```powershell
+$netsh = "$env:SystemRoot\System32\netsh.exe"
+& $netsh interface ipv4 show addresses
+& $netsh interface portproxy show v4tov4
+```
+
+Verify the candidate is inside Windows' WSL NAT subnet, not the host adapter's
+address. Identify only the already-existing PhotoHost listen address (the LAN
+address, or loopback if configured) on port 80; keep the previous target for
+rollback. **If unsure, leave the forwarding unchanged.** Then type the reviewed
+addresses yourself; nothing is automatically passed across the privilege boundary:
+
+```powershell
+$listen = Read-Host 'Existing PhotoHost listen IPv4 address on port 80'
+$nat = Read-Host 'Reviewed WSL NAT IPv4 target'
+foreach ($value in @($listen, $nat)) {
+    $ip = $null
+    if (-not [Net.IPAddress]::TryParse($value, [ref]$ip) -or
+        $ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or
+        $ip.ToString() -cne $value) { throw 'A canonical IPv4 address is required' }
+}
+& $netsh interface portproxy set v4tov4 "listenaddress=$listen" listenport=80 "connectaddress=$nat" connectport=80
+if ($LASTEXITCODE -ne 0) { throw 'Forwarding refresh failed' }
+& $netsh interface portproxy show v4tov4
+```
+
+Repeat only for another existing PhotoHost rule if needed; no firewall or new
+rule is needed. Verify the LAN URL from another device. Roll back a manual
+forwarding edit with the same command and the recorded previous target.
+
+**Restarts.** Windows *Restart* is a cold boot, so the startup trigger runs. With
+Fast Startup on, *Shut down* hibernates the kernel and the next power-on is a
+resume: the startup trigger does not run, and the app returns at your logon.
+Restart instead, or turn Fast Startup off yourself; these scripts do not change
+that global setting. A restart ends the distro abruptly, so containers resume
+from a crashed state like after a power loss. If you run `Stop-PhotoHost.ps1`
+first, the app deliberately stays stopped until you run `Start-PhotoHost.ps1`.
+Reserve this PC's LAN address in your router; the distro NAT address can still
+change. Test both Restart and Shut down, not just starting the task by hand.
+
+**Hold and remove.** `wsl -d photohost -u root --exec touch /srv/photohost/boot-hold`
+turns automatic start off without elevation (delete the file to turn it back on).
+`.\deploy\Unregister-PhotoHostStartup.ps1`, from an elevated PowerShell, removes
+the owned task and the script copies it installed and leaves the app, the distro,
+WSL, the firewall rule and the port forwarding alone. A running resident task
+needs `-StopRunning` (ideally after `Stop-PhotoHost.ps1`); `-RemoveLogs` also
+deletes the logs.
+
+**Inert regression checks (no task registration).** Run
+`.\deploy\tests\Test-PhotoHostStartup.ps1 -ScratchRoot <existing-private-D-folder>`
+in both Windows PowerShell 5.1 and PowerShell 7 with `-NoProfile` and process-only
+`-ExecutionPolicy RemoteSigned` where needed. The test runner
+stubs all task, process, ACL and networking mutations; it removes its own scratch.
+The committed-tree Python gate builds the native checker from its export using
+the same pinned offline compiler image as the Dockerfile. That image is part of
+the cache key; missing compiler coverage fails rather than skipping the tests.
+
+### Maintenance page
+
+While the API is unavailable, nginx answers `503` instead of a refused
+connection or a bare `502`: navigation to `/photos/` gets a branded HTML page with
+`Retry-After`, and `/photos/api/`, `/photos/assets/` and `/photos/media/` get a
+JSON body of the declared type, whatever the URL suffix or `Accept` header
+(`deploy/nginx.conf`, tested in `api/tests/test_maintenance_page.py`). The page's
+files live in `deploy/maintenance/public/` and are served from
+`/srv/photohost/run/ingress/unavailable`, which `start.sh` refreshes atomically
+without recreating ingress. `/photos/_unavailable/?preview` shows the page while
+the app is up.
+
+An open tab treats a network error or the `X-PhotoHost-Unavailable` header as one
+"down for maintenance" screen (`api/frontend/src/outage.js`, `Unavailable.svelte`).
+It retries reads, polls `/photos/api/ready` with backoff, and recovers by itself
+without a reload loop; it offers the update banner if the build changed.
+
+Tell people what is happening with
+`.\deploy\Set-PhotoHostMaintenance.ps1 -Message 'Moving the library to a larger disk.' -Until (Get-Date).AddHours(2)`
+(1 to 200 characters, one line; `-Until` is optional and shown in each viewer's
+local time) and remove it with `-Clear`. A notice takes effect at once, needs no
+restart, and is cleared at the end of any start that took the app down. Starts
+write their own plain notice ("PhotoHost is being updated", "starting", or "The
+update did not finish. It is being fixed.") but never replace one you set.
+
+`-Maintenance` keeps the ingress running while writers drain. `start.sh` validates
+the new `nginx.conf` with `nginx -t` before touching anything, recreates `web`
+only when that file changed or its published port no longer answers (a lost
+`docker-proxy`), and otherwise leaves a working ingress untouched. The first release
+that adds the maintenance page changes `nginx.conf` and the `web` mounts, so it needs
+`-Maintenance` once.
+
+What it covers, by outage and client:
+
+| Outage | Fresh visit | Open tab | Notes |
+|---|---|---|---|
+| API down, ingress up (stopped or crashed API, `-Maintenance`, `-KeepIngress`) | page (`503`) | one screen, auto-recovers | every origin, including plain-HTTP LAN |
+| Ingress or distro stopped | **not covered** | one screen, auto-recovers | nothing inside the distro can answer |
+| Distro stopped, browser has visited a secure origin (`localhost`, Tailscale HTTPS) | page, from a service worker | one screen, auto-recovers | no owner message; at `/photos` and `/photos/` |
+| Listener accepts but never answers (a stalled forwarder) | not covered without the service worker | bounded probes; "Check now" always re-enables | the service worker serves its own files cache-first and gives up on the network after 12 s |
+
+A service worker needs a secure context, so plain-HTTP LAN
+(`http://192.0.2.10/photos`, for example) cannot have one: with the distro stopped that origin
+still shows a refused connection on a fresh visit. Its scope is `/photos`, so
+unrelated paths on the same origin are untouched, and it reads and prunes only its
+own `photohost-unavailable-*` caches. Covering a fresh visit or plain-HTTP LAN while
+the distro is stopped needs something answering on the Windows side (a small fallback
+server or a changed portproxy). That is a global Windows change, so it is deliberately
+not part of this deployment and needs the owner's explicit approval first.
 
 ### Independent health and incident detection
 
@@ -242,7 +509,8 @@ and incompatible API/write or worker contracts require
 schema upgrade with first adoption. A normal start refuses detected maintenance
 before stopping the active service; declare semantic incompatibilities even if
 the schema number is unchanged. Pause any manually launched library writers
-before maintenance. In maintenance, ingress and writers drain before migration;
+before maintenance. In maintenance, writers drain while ingress keeps answering
+with the maintenance page, before migration;
 the suggestion helper and migrator exclude one another. Unknown DB versions
 are always refused. After DDL, recover **forward** with compatible verified
 code, not an old API or an automatic live DB restore. For a bad compatible
@@ -250,6 +518,121 @@ release, revert on `main` and verify/sync/start the descendant normally. Never
 manually change the route or marker. A drain timeout reports incomplete cleanup
 without forcing an in-flight write to exit. If a post-switch worker/cleanup
 step fails, the marker identifies the serving API; retry the same commit.
+
+### Cooperative app maintenance windows
+
+`deploy\Invoke-PhotoHostWindow.ps1` (PowerShell 7.5+) keeps the operator's
+window history under `D:\PhotoHost\work\release-coordination\maintenance`,
+not in the app database or Git. It records a plan, hold time, producer
+statements, inspections, actual start/end, outcome and explicit release.
+No command stops services, authorizes deletion, grants compaction permission
+or proves deployment. The existing notice, boot hold, unfinished-start latch,
+Start's own graceful drain and release confirmation remain necessary.
+
+Main first runs `enroll` once, from clean `main`, while WSL is already
+available **outside any maintenance window**. This explicitly reserves the
+private directory via `work-dir.sh`, checks NTFS ownership/ACLs and reparse
+points, and binds enrollment to the storage volume GUID and Windows user.
+Only `enroll` can initialize. `status` is a Windows-only read of the last
+atomically published snapshot; it never obtains a lease, starts WSL, creates
+files or substitutes OPEN for an unavailable store. All record updates use
+the owner's `Global\PhotoHost-maintenance-<SID>-photohost` mutex, not the
+startup task mutex. Abandonment gives the next writer ownership, not a reset:
+it validates the last snapshot; incomplete inspections remain pending.
+
+```powershell
+$tool = '.\deploy\Invoke-PhotoHostWindow.ps1'
+$rev = (git rev-parse HEAD).Trim()
+$w = & $tool plan -Release $rev -Data @{scope='app';owner='main';services=@('api','api-green','worker','sync');from='2026-12-01T10:00:00Z';until='2026-12-01T10:30:00Z'} | ConvertFrom-Json
+$target = @{Window=$w.id;Release=$rev}
+& $tool close @target
+& $tool status
+# Each producer, after checking actual in-flight work and its launch paths:
+& $tool hold @target -Data @{producer='recognition';state='held';detail='Audit finished; no pending child or receipt. Holding future runs for this window.';evidence='D:\PhotoHost\work\recognition-improvement\<evidence>'}
+```
+
+Replace example dates, release, services and evidence with real values.
+`plan` can extend the fixed producer roster with `additional_producers`, not
+remove entries. Gate the **exact final release before `close`**. There is no
+verify bypass for main: if the release changes, reconcile, cancel, reopen,
+gate the new SHA and plan a new window. Start, Sync and Stop stay operator-only.
+`close` denies new grants from the participating code below; it does not stop
+in-flight transactions or arbitrary commands.
+Use `state='unknown'` to report or revoke a hold when anything is unaccounted
+for. The latest entry wins for that producer and window; previous entries are
+retained. A new window or release cannot reuse them.
+
+| Producer/entry point | Admission boundary; what its owner must account for |
+|---|---|
+| App optimization, recognition, mobile review, job health | Operator-held schedules, queued sessions, private experiments, descendants and future invocations outside the named wrappers. |
+| Suggestion bridge | Refreshed poll: before HTTP attention through `wake`, native send and `wake_receipt`. Standalone pinned metadata tool: before its one-off through response. Router's independent runs, prepared dispatches, manual sends and late external callbacks still need the router's hold. |
+| Incident bridge | Refreshed poll: before `pending` through `claim`, native send and `record-request`. Existing consumer claims, queued diagnoses and separate session work still need a hold; no change of remit. An accepted send is not execution. |
+| `Test-PhotoHostTree.ps1`, `Invoke-PhotoHostFeedbackAudit.ps1` | Current wrappers (including `-CheckOnly`) from before the first WSL call through return. Inspect surviving raw Docker jobs, not just Windows PIDs. Fixture harnesses, direct shell builds and older checkouts remain operator-held. |
+| Installed boot bundle | Owner inspects actual installed version/keepalive and reboot exposure. A checkout SHA, a task name, and a recent idle sample do not establish coverage. |
+| Operators and other sessions | Start/Sync/Stop, maintenance notice, import, provision, release-record/harness, publish, network, storage/move, startup/task registration and direct Docker/WSL paths are operator-held. Obtain scoped holds for other users/worktrees; unknown owners block. |
+
+`status` is a diagnostic snapshot, never admission. The Windows participant
+and `close` serialize on the same global mutex. The participant opens the
+enrollment file (`Open`, `Read`, share **Read only**: no write/delete/replace),
+writes a flushed `job-<id>.json` on D: **before** its first effect, then releases
+the mutex but keeps the handle through the last receipt. Status uses
+`Read`/`ReadWrite|Delete`. Under closure the drain probe opens the same file
+`ReadWrite`/`Read` without writing; a sharing violation means wait. Atomic
+publication retries sharing violations only (four 40 ms waits). Busy, missing,
+unreadable, malformed or wrong-volume state is not a grant. No WSL lookup,
+fallback store, expiry-based clearance or independent maintenance poller.
+
+The `jobs` in status list the holder PID, original caller PID/start time and
+last recorded operation. Success retires the obligation; exit, timeout or lost
+receipt does not. A poll with its previous job outstanding refuses another
+poll (do **not** replay sends). If a handle disappears, identify the caller and
+ensure its callback cannot resume. Inspect containers (`photohost-verify-<id>-*`
+and `photohost-feedback-<id>` for current runners), processes, durable
+claims, native queue and receipts with their owners. During `holding`,
+`inspect @target -Data @{purpose='diagnostic'}` can collect runtime evidence
+after handle drain but before every producer has checked in. It **cannot**
+clear a window. With the responsible producer held and current clear inventory,
+main can `reconcile-job @target -Data @{job=...;operation=...;inspection=...;
+detail=...;evidence=...}`. Supply the exact operation (`$null` if none); this
+archives the obligation and evidence, not an external receipt. Never remove the
+file by hand. Uncertain external disposition or unknown future work stays held.
+
+Bridge coverage is **not** activated by deploying a commit. Until the owner
+approves refreshing each pinned resident, hold it as unverified. Check the
+actual checkout's bridge and `deploy` admission files against the gated tree,
+then compare each passive identity tool's `residentAdmission` protocol and
+function fingerprint with that tree's offline `bridge-admission.test.mjs`
+output. A branch, session ID or updated file alone does not identify loaded
+code. Keep pins and opt-ins unchanged. Even a match does not prove a natural
+end-to-end receipt.
+
+After **every** producer has recorded a hold, main runs `inspect @target`.
+This records an inspection ID *before* running its fixed read-only collector:
+serving SHA, service container IDs, raw containers, state and mounts, container
+and distro processes (no command arguments), and mount targets/types.
+Unexpected active containers, changing inventory/marker or an incomplete
+probe block the window. `inspect` does not take the deploy/schema locks and
+does not stop API slots, sync or worker. Service containers and their extra
+`exec` processes need review even when the probe exits zero. It is a point
+observation, not a fence against new commands. Review the saved private log
+and producer evidence for anything missed. Missing hold, unverified launcher
+version, still-live producer, uncertain receipt or unknown future-launch
+coverage means **do not begin**. For a lost inspection process, verify the
+exact process/descendants have finished; `reconcile-inspection @target
+-Data @{inspection=...;detail=...;evidence=...}` records failure, not success.
+Run a new inspection. A later hold also invalidates the previous inspection.
+
+`begin @target -Data @{inspection=...;detail=...;evidence=...}` records
+main's actual start once the exact current inspection has been reviewed.
+Main then runs the existing maintenance procedure. `end @target -Data
+@{outcome='succeeded'|'failed'|'cancelled';detail=...;evidence=...}` records
+what actually happened. A cancellation before work starts has no actual
+start time. All outcomes leave the hold in place until main checks recovery
+and runs `reopen @target -Data @{detail=...;evidence=...}`. Neither the
+estimate nor a successful Start releases it automatically. If state is lost
+or corrupt, retain it, restore the matching enrollment and snapshot from
+trusted private evidence, and reconcile outstanding work; never create a new
+OPEN replacement. Distro-off windows are unsupported.
 
 On legacy adoption, an existing protected canonical `.env` wins. Otherwise
 only the allowlist and worker timezone can be reconstructed automatically,
@@ -280,9 +663,10 @@ comparison does not measure phone latency, migrations or actual model load.
 
 To uninstall, export
 backups first and, only when ready to
-permanently lose this app's data, unregister the `photohost` distro. Remove only
-its two portproxy entries and its named firewall rule; never reset all proxies
-or the firewall.
+permanently lose this app's data, unregister the `photohost` distro. If automatic
+start was registered, run `.\deploy\Unregister-PhotoHostStartup.ps1` first. Remove
+only its two portproxy entries and its named firewall rule; never reset all
+proxies or the firewall.
 
 ## Private Tailscale access
 
@@ -323,14 +707,22 @@ Use `@` in the search bar to suggest people. Select names such as
 including face assignments, corrections, and manual person tags. Names with
 spaces are quoted automatically. Remove a mention to broaden the results;
 add ordinary text to search semantically within the matching photos.
-When editing a Recently labeled search, sorting follows the new query: it
-stays Recently labeled for one person, or returns to the applicable default
-when words or another person make that sort unavailable. Other filters stay.
-Apply a date range on any photo grid, and search within the current grid to
+Recently labeled stays selected when you edit a search. It uses the newest
+current assignment or tag for any selected person, or any visible person when
+none is selected. Albums start in their saved order. Word searches start in
+Best match order; choosing another sort orders the closest 300 matches across
+pages, rather than turning a word search into a timeline of the entire library.
+Choose Best match to browse the full ranking again.
+Set a start date, an end date, or both on any photo grid. Leave both blank
+to see all dates. Search within the current grid to
 combine its person, place, category, album, or status filters with the query.
-Use **Filters** on Timeline or Search to select a place, category, album,
-visibility, and original state independently. Timeline and Search links retain
-the applied filters and submitted query after reload or when opened in a new tab.
+Use **Filters** on Timeline or Search to choose a state or region, then
+optionally narrow to a city. Category, album, visibility, and original state
+can be selected independently. On phones, Timeline keeps
+**Dates**, the current sort order, and **Filters** together below the photo
+count. When a date range is applied, it appears beside the count. Timeline and
+Search links retain the applied filters and submitted query after reload or when
+opened in a new tab.
 Person-only lookups do not need the semantic model. Both `/photos/api/photos`
 and `/photos/api/search` accept the same filters; repeated `person_ids` and
 the existing `person_id` filter combine with mentions using AND. A search may
@@ -346,6 +738,12 @@ derived files; API mounts these read-only. Each service writes only its own
 database columns/tables and heartbeat row. The schema guards insert boundaries,
 forbids deletion/replacement of photo/source identities, and computes visibility
 and person membership with generated columns/views.
+
+Experiments and other agent-generated data go in `D:\PhotoHost\work`, not on the
+distro disk (see AGENTS.md "Environment"). `deploy/work-dir.sh <name>` returns a
+directory there and refuses when D: is not mounted. The folder inherits
+`D:\PhotoHost`'s owner-only ACL; it can hold database snapshots, so protect it
+like the originals.
 
 OneDrive files explicitly reported as zero bytes are recorded with
 `skipped_reason=empty_file` and logged without blocking the rest of the import.
@@ -420,8 +818,9 @@ empty mount point is made immutable while unmounted. At run time, sync and worke
 (`PHOTOHOST_REQUIRE_ORIGINALS_MARKER=1` in Compose), sync re-checks it every cycle,
 and sync refuses to mark a large share of present originals as purged when they are
 missing (more than 100 and more than 5%) unless `PHOTOHOST_ALLOW_MASS_PURGE=1`.
-The boot-time restore (`deploy/boot.sh`, when present) calls the same
-`ensure_originals_storage` function with the path from `Get-PhotoHostOriginalsPath`.
+The boot-time resume (`deploy/boot.sh`; see Automatic start after a Windows reboot)
+calls the same `ensure_originals_storage` function with the path from
+`Get-PhotoHostOriginalsPath`.
 Without `storage.conf`, a marker is written once on the distro disk and nothing
 else changes; a vanished originals directory is never recreated as an empty store,
 and nothing starts while `originals.c-premigration` exists (an interrupted cutover).
@@ -561,6 +960,10 @@ The source publisher can mirror approved deployed trees to
 history is never pushed. Publication requires explicit owner approval of the
 destination, visibility, public identity and one-time or recurring scope;
 deployment alone does not authorize a public push.
+When the site owner has given recurring approval, the main coordinator publishes
+after each healthy, confirmed deployment without asking again. An ordinary
+service start does not publish. If publication fails, the release stays live;
+report the public mirror as out of sync until the deployed tree is confirmed.
 `deploy/Publish-PhotoHostSource.ps1` checks the live commit and adds its tree as
 one new public commit under the public author identity, using a generic message
 rather than copying private commit subjects. It pushes only the selected branch,
@@ -576,6 +979,12 @@ larger than 5 MB. It also refuses when GitHub has changes that local `main`
 lacks, so do not merge pull requests (including Dependabot's) on GitHub; apply
 them through a local branch instead.
 The privacy scan is enforced even when the selected tree is already published.
+
+The daily GitHub intake thread reads open pull requests and accessible
+Dependabot and CodeQL alerts. It compares proposed changes to local `main`
+(the histories have different commit IDs), prepares applicable fixes in its own
+worktree, and hands them to main like any other release. It does not merge or
+close PRs, change alerts, deploy, or publish.
 
 Run `.\deploy\Test-PhotoHostSource.ps1` to exercise publication against isolated
 local repositories without accessing the live app or GitHub.

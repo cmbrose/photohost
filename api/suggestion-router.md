@@ -39,7 +39,10 @@ only the polling wake path. A restarted CLI may have a new SDK identity and
 requires explicit re-pinning. The hourly schedule can still reconcile through
 the approved CLI when the fast path is unavailable. The application must be
 running for native scheduling; nothing guarantees progress while the PC/app is
-off. An empty bridge poll never invokes a model.
+off. An empty bridge poll never invokes a model. Polls are edge-triggered:
+only owner input, checks and dispatch retries that became pending after the
+latest wake claim permit another wake, so work a run was already woken for
+does not wake the router again until something changes.
 
 The helper Compose profile `suggestions` is not started with the app. Each
 metadata command runs an isolated, short-lived, network-disabled container
@@ -165,7 +168,7 @@ source edits, or a deployment operation.
 | `receipt` | `token`, `operation_key`, `state`: sending/accepted/uncertain/confirmed/failed. A failure needs a safe `error_code`: definitely_unsent/unavailable/rejected. Leaving uncertain for failed additionally requires evidenced `confirmed_not_delivered:true`. |
 | `bind` | `token`, `assignment_key`, logical `owner_name`, actual `session_id`, actual `project_id`. Binding is immutable; rerouting gets a new assignment epoch. |
 | `registry` | `{}`; private assignment-to-session mapping, never expose through HTTP or in-app replies. |
-| `wake` | Bridge only: `{"revision":123}`. One outstanding wake at a time. |
+| `wake` | Bridge only: `{"revision":123}`. The server decides from its own records, not this value, whether anything became pending since the latest claim. One outstanding wake at a time. |
 | `wake_receipt` | Bridge only: exact `operation_key`, `state`: accepted/uncertain. Neither means execution. |
 
 Example initial publication after `show`:
@@ -199,7 +202,9 @@ use the returned operation key, which may belong to an earlier preparation.
 active stage is one hour. Terminal stages have no automatic next check.
 
 `needs_you` creates a question event. The owner can answer, delegate judgment,
-say they do not know, or close the request. An answered identical question
+say they do not know, or close the request. While the question is pending, its
+next check neither wakes the router nor lists it in the inbox; any of those
+responses, or a withdrawal, wakes the router. An answered identical question
 cannot be posted again in that generation. `blocked` requires a reason and
 next action; owner input makes it reply_received without retrying external
 effects. A retry cannot replace answering a pending question; the API refuses
@@ -213,7 +218,45 @@ no_change/declined/duplicate. `duplicate` also needs a different, same-owner
 hashes plus main confirmation and behavior verification. Store no private
 session identities, raw logs or credentials in replies/evidence fields.
 
+## Release records
+
+An owner's handoff for a correlated assignment is held in the private release
+record described in AGENTS.md "Release records and routing", kept outside Git
+under `D:\PhotoHost\work\release-coordination`, one record per immutable
+candidate commit. It is not a suggestion writer: `deploy/release_record.py`
+imports no database or network code and neither writes the suggestion tables
+nor sends a message. Its `notify` command (`kind` ready, deployed or verified,
+`to=router`) returns the keyed message: the assignment's `suggestion_id`,
+`generation`, `assignment_key`, `input_revision` and `request_kind` unchanged, a
+`result_key` derived from the suggestion and generation, the kind and the
+commit, the router stage spelling for it (`ready_for_main`,
+`awaiting_verification`, `completed`), an owner-readable `text` and a
+`next_action`, the handoff commit and gate tree, and, once main has confirmed,
+the deployed commit. Its `evidence` object is context for the router, not a
+publish field: `live_ancestry` says only that the live tree contains the
+candidate, and `behavior` (`not_verified`, `verified`, `failed`, `inconclusive`)
+comes only from checks on the live app. The tool never sets `main_confirmed` or
+`behavior_verified`; the router establishes them as step 9 requires, and
+`completed` for an implementation needs `behavior.state` of `verified`. The
+sender sends the message with a native session tool when `send_permitted` is
+true and records the receipt; every repeat returns `send_permitted:false`, so an
+uncertain delivery is reconciled, never resent. Main's `confirm-deployed` binds
+its ancestry answer to the exact candidate and live commit it checked and
+confirms a later live commit only for an accepted candidate; only that can
+produce the `deployed` message. A revised commit is a new record with a new
+`result_key`; the router must not treat a result for an older commit as the
+newer one, and an approval never carries over to a revised SHA.
+
 ## Failure, maintenance, and rollback
+
+In an owner-refreshed resident the Windows admission grant spans attention,
+the durable wake claim, native send and final receipt. Pinned standalone
+metadata commands take their own grants; neither grants approval for a
+separate native dispatch. Before a window the router must still account for
+its run, queued work, `prepare`/`receipt` gaps and delayed external callbacks.
+Relate the exact outstanding job/operation to the router ledger; never send
+again to obtain a missing receipt. A closed poll cannot start WSL. See README,
+"Cooperative app maintenance windows", for identity and recovery checks.
 
 The original request and all events persist in SQLite and its consistent
 backups. Registry mappings and unsent result keys are private operational
@@ -224,8 +267,10 @@ not blind replay. Suggestions are not purged by age.
 
 The UI polls only while visible. It shows delayed/not-connected processing
 from actual router execution times; it cannot detect every kind of runtime
-failure. The fast bridge cannot cold-start a CLI. Hourly scheduling is recovery,
-not a guaranteed completion deadline.
+failure. The fast bridge cannot cold-start a CLI. A run that leaves work it was
+woken for unprocessed is not woken again for that work; the hourly schedule
+reconciles it. Hourly scheduling is recovery, not a guaranteed completion
+deadline.
 
 To pause, disable the bridge and the saved same-thread schedule through their
 approved controls. Preserve pending assignments and explain late results.

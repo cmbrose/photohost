@@ -6,6 +6,7 @@ const id = "a".repeat(32);
 function fixture() {
   const calls = [];
   const options = {
+    admit: (_name, action) => action({ check() {}, async mark() {} }),
     config: { enabled: true, sessionId: "resident", workspacePath: "checkout" },
     cwd: "checkout", branch: "main",
     session: { sessionId: "resident", send: async value => calls.push(["send", value]) },

@@ -172,6 +172,19 @@ def test_verified_unknowns_are_background_not_a_shared_identity():
     assert np.allclose(projection, expected)
 
 
+def test_photo_context_adds_only_training_examples_with_one_shared_photo_budget():
+    rows = [{"photo_id": p, "cluster_id": cluster, "supervision": source} for p, cluster, source in
+            [(1, 1, "individual"), (2, None, "individual"), (3, 3, "photo_context"),
+             (3, None, "photo_context"), (4, 4, "photo_context"), (5, 5, "photo_context"),
+             (6, 5, "individual"), (7, 7, "photo_context")]]
+    labels = np.array([1, -2, 1, -4, 1, 1, 1, 99])
+    splits = np.array([0, 0, 0, 0, 3, 0, 4, 0])
+    direct = np.array([True, True, False, False, False, False, True, False])
+    chosen, quality = training_sample(rows, labels, splits, direct & (splits < 3) & (labels >= 0), direct)
+    assert chosen.tolist() == [0, 1, 2, 3]
+    assert quality.tolist() == [1., 1., .125, .125]
+
+
 def test_rejected_identity_assignments_are_reported_and_block_promotion():
     scores = (np.array([.9, .9, .9]), np.array([.2, .2, .2]), np.array([1, 2, 1]))
     result = recognition_metrics(scores, np.array([-1, 2, 3]), np.array([True, True, True]),

@@ -148,6 +148,52 @@ async function target44(locator) {
 }
 const writes = api => api.calls.filter(call => call.method === 'POST' && !call.suffix.endsWith('/read'));
 
+for (const width of [390, 360]) {
+  test(`new suggestion actions stay aligned and usable at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 844 });
+    const api = await mockSuggestions(page);
+    await page.goto('/photos/#suggestions');
+    await page.getByRole('button', { name: 'New suggestion', exact: true }).click();
+    const form = page.getByRole('form', { name: 'New suggestion', exact: true });
+    const input = page.getByLabel('Your suggestion', { exact: true });
+    const submit = form.getByRole('button', { name: 'Submit suggestion', exact: true });
+    const back = form.getByRole('button', { name: 'Back to list', exact: true });
+    const discard = form.getByRole('button', { name: 'Discard draft', exact: true });
+    await expect(submit).toBeDisabled();
+    await input.fill('Make the suggestion buttons easier to use.');
+    await submit.scrollIntoViewIfNeeded();
+    const boxes = [];
+    for (const button of [submit, back, discard]) {
+      await expect(button).toBeInViewport({ ratio: 1 });
+      await target44(button);
+      boxes.push(await button.boundingBox());
+    }
+    const screenshot = testInfo.outputPath(`new-suggestion-${width}px.png`);
+    await page.screenshot({ path: screenshot });
+    await testInfo.attach(`new-suggestion-${width}px`, { path: screenshot, contentType: 'image/png' });
+    for (const box of boxes) {
+      expect(Math.abs(box.y - boxes[0].y)).toBeLessThanOrEqual(1);
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
+    }
+    await phoneFits(page);
+    await back.click();
+    await expect(form).toHaveCount(0);
+    await page.getByRole('button', { name: 'Resume draft', exact: true }).click();
+    await expect(input).toHaveValue('Make the suggestion buttons easier to use.');
+    await discard.click();
+    await expect(form).toHaveCount(0);
+    expect(writes(api)).toHaveLength(0);
+    await page.getByRole('button', { name: 'New suggestion', exact: true }).click();
+    await expect(input).toHaveValue('');
+    await input.fill('A fresh suggestion after discarding.');
+    await submit.click();
+    await expect(page).toHaveURL(/#suggestions\?id=1$/);
+    await expect(page.locator('.event-body')).toHaveText('A fresh suggestion after discarding.');
+    expect(writes(api)).toHaveLength(1);
+  });
+}
+
 test('real HTTP submission persists escaped text, optional safe context, and direct navigation', async ({ page }) => {
   await page.addInitScript(() => Object.defineProperty(crypto, 'randomUUID', { value: undefined }));
   const posted = [];

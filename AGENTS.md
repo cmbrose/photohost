@@ -17,6 +17,8 @@ the live app. Every session must follow the rules below.
   off, not as deployed.
 - Keep handoffs to what the coordinator cannot get from the branch: the commit,
   the tree hash the gate printed, risk, rollback, and the post-deploy check.
+  Put them in the candidate's release record (see "Release records and
+  routing") so the message itself can be one line naming the commit.
   Do not re-send history or test logs. If `main` moved after your last run,
   merge it again and re-run before handing off, so `main` can fast-forward.
 - One session per checkout. Never edit or deploy from a checkout another
@@ -48,6 +50,122 @@ are not tested, so commit before verifying. When you change what a suite
 depends on, update its exclusions in `deploy/PhotoHostVerify.ps1`; a new path
 counts as an input unless it is listed there. `-CheckOnly` reports recorded
 passes without running anything.
+
+## Release records and routing
+
+Each immutable candidate commit has one private release record, outside Git in
+`D:\PhotoHost\work\release-coordination` (reserved with `work-dir.sh
+release-coordination`; no fallback location). It holds the owner and
+correlation key, exact commit/base/tree, each suite's gate key and recorded
+pass, the maintenance requirement, risk, rollback, an evidence pointer (D:,
+`git:` or `repo:`; never C:), the post-check owner/action and the disposition:
+`draft`, `ready`, `accepted`, `deployed`, or `rejected`/`withdrawn`/`superseded`.
+`.\deploy\Invoke-PhotoHostRelease.ps1 <command> -Role owner|main -Actor <session>
+[-Rev <commit>] [-Data @{...}] [-RequestKey <key>]` gathers the git facts and runs
+`deploy/release_record.py` offline (no network; the verified cache and deployed
+marker read-only; the records directory the only writable mount). Updates are
+locked and atomic, and a corrupt or busy record refuses rather than guesses.
+`-Rev` (default this checkout's `HEAD`) is the one candidate a command is about:
+`-Data.commit` may only restate it, and a different commit is refused before
+anything runs. After changing `release_record.py`, `PhotoHostRelease.ps1` or the
+wrapper, run `.\deploy\Test-PhotoHostRelease.ps1`: it drives the same code
+against an isolated fixture on D: (git repo, records, passes and marker are all
+copies; it removes the fixture and logs to `release-coordination-evidence`). It
+is not part of the `Test-PhotoHostTree.ps1` gate, so a handoff that touches this
+tooling quotes its latest log. Never test a false confirmation against the
+shared records.
+
+- Owner: `open` (idempotent per commit) with `-Data @{correlation_key; owner;
+  maintenance=@{required='no'|'yes'; reason}; risk; rollback; evidence;
+  post_check=@{owner; action}; reply; suggestion=@{...exact Suggestion v1 keys}}`,
+  then `ready` from the clean, committed checkout after the gate. `reply` is the
+  owner-readable sentence the router will use (required with `suggestion`). `ready`
+  refuses unless every suite key has a recorded pass, `main` is still the base,
+  and every field is stated. `update` edits a draft; `withdraw` closes it.
+- Hand-off to main: after `ready`, `notify -Data @{kind='ready'; to='main'}`.
+  Only a `prepared` answer with `send_permitted:true` authorizes sending its
+  one-line message (commit, tree, pointer to `show`); record `notify-receipt`.
+  A repeat answers `unchanged` with `send_permitted:false`: do not send again,
+  whether or not the record has since been accepted. This holds for every
+  record, not only Suggestion-correlated ones.
+- A revised commit is a new record: `open -Data @{inherit_from=<old commit>}`
+  carries only the owner, correlation and Suggestion keys. It never carries a
+  claim, gate pass or approval, and it supersedes the older unfinished record.
+  Re-state the claims and re-run the gate for the new SHA.
+- Main: `list -Role main -Actor main -Data @{attention=$true}` shows deploy-ready,
+  unresolved-owner and risk/decision items only. `accept` re-checks the passes.
+  After `Start-PhotoHost.ps1`, `confirm-deployed -Rev <candidate>` reads the
+  live marker once and git decides whether that exact candidate is contained in
+  that exact live commit; the request carries both ids and the helper refuses an
+  answer for another candidate, a marker that moved in between (retryable: rerun)
+  or an unreadable marker. The live commit may equal the candidate (any state) or
+  be a later commit that contains it, which confirms only an `accepted` record.
+  A `ready` record, or one a later release happens to contain, is never
+  confirmed by ancestry alone. Name the candidate with `-Rev`; when a release
+  has several, run it once per candidate. This establishes that the live tree
+  contains the commit, not that it behaves. Record candidate, deployed and
+  naturally-qualified evidence separately with `observe -Data @{kind=
+  'candidate'|'deployed'|'natural'; ...}`; a gate pass is never production
+  qualification.
+- Router: the tool writes nothing to the suggestion tables and sends nothing.
+  `notify -Data @{kind=...; to='router'}` (Suggestion-correlated records only;
+  others answer `not_applicable`) returns the keyed message for the router:
+  the exact v1 keys, a `result_key`, the router's own `stage` spelling
+  (`ready_for_main`, `awaiting_verification`, `completed`), an owner-readable
+  `text` that says what is and is not true yet, a `next_action` naming who does
+  what next, `handoff_commit`, `gate_tree`, and `evidence` keeping `live_ancestry`
+  apart from `behavior`. `ready` is sent by the owner; `deployed` (needs
+  `confirm-deployed`) and `verified` (also needs a passed `deployed`/`natural`
+  observation, and adds `result_kind='implemented'`) are sent by main. `evidence`
+  is context for the router agent, not a publish field, and the tool never sets
+  `main_confirmed` or `behavior_verified`. Send it with `send_session_message`
+  only on `prepared` with `send_permitted:true`, then record `notify-receipt`
+  (accepted, uncertain, confirmed, or failed with an error_code). Every repeat,
+  for every kind and recipient, returns `unchanged` with `send_permitted:false`;
+  never resend an uncertain message.
+- Direct findings to the session that owns the code or domain with `finding
+  -Data @{key; to=<session>; severity='info'|'risk'|'decision'; summary}`. A
+  read-only reviewer (mobile review, job health, an independent reviewer) sends
+  its finding to the owning session itself when the owner is known, and the owner
+  records it; it goes to main only when ownership is unresolved or it is a risk
+  or decision. Cross-component work has one integration owner (the record's owner, with
+  contributors listed) who merges the parts, runs the gate and hands off once.
+  Only deploy-ready work, unresolved ownership (`to='unresolved'`), risks and
+  decisions go to main; routine acknowledgements, received/progress messages and
+  `info` findings do not. An acceptance receipt is only for suggestion
+  deduplication.
+- Main reads all of `D:\PhotoHost\work\coordinator-logbook\notes.jsonl`
+  (`Logbook.ps1` with no arguments) on resume and before handoffs, maintenance
+  and follow-ups, and appends a dated, factual note at each material decision.
+  Notes are append-only; correct by reference to the earlier note. Keep traffic,
+  repeat gates, ready-to-live and escaped defects distinct. Only main writes it.
+
+## Cooperative app maintenance windows
+
+After main commissions the window store, **before invoking WSL, Docker, the
+live app, or a native send that could wake a producer**, run
+`.\deploy\Invoke-PhotoHostWindow.ps1 status` on Windows. Do not query WSL to
+find out whether it is safe to query WSL. `HOLD` means admit no new work and
+account for work already started; an exit other than zero or
+`UNKNOWN/UNAVAILABLE` is not open. See README, "Cooperative app maintenance
+windows", for enrollment, hold and recovery commands. Each producer appends
+its own time-stamped `hold` for the exact window and release in the shared
+record, not an ACK message to main. Late sends and receipts require
+reconciliation by their existing owner, not a resend. Do not edit bridge pins
+or change Incident triage's remit.
+
+Only the current verify/feedback wrappers and owner-refreshed, version-verified
+bridge code enforce Windows admission through their final effects/receipts.
+Gate the exact release before closing; there is no bypass. A lost handle can
+leave a job, container or uncertain native send: reconcile each exact durable
+obligation; never resend it. Status is not admission. Main may proceed only
+with independent holds against *future* launches from all nonparticipating
+paths and current process, container, mount and outstanding-operation evidence.
+If that cannot be established, leave the window held. An SDK identity pin is
+not evidence of which code is resident; no automatic refresh. `start.sh`
+still exclusively owns the deploy lock, schema exclusion and service drain.
+A window, notice, inventory or checksum is never deletion consent. Only app
+maintenance is supported, not stopping or compacting the distro.
 
 ## How to deploy (main checkout only)
 
@@ -83,7 +201,18 @@ separate request. This includes documentation and configuration changes.
    `http://localhost/photos/api/health` reports healthy. Also spot-check that
    recently shipped features are still present. Report deployment or
    readiness failures explicitly.
-5. Tell any sessions whose work you merged that their change is now live.
+5. For each merged record run `confirm-deployed`, send the `deployed`
+   notification it prepares to the router when the record has Suggestion keys,
+   and tell any sessions whose work you merged that their change is now live.
+6. With recurring publication approval recorded in the site's private logbook,
+   main publishes the confirmed, healthy **serving** revision to the approved
+   GitHub destination after every release. Check window status, verify the repo
+   and visibility still match the approval, and run `Publish-PhotoHostSource.ps1
+   -Rev <serving-sha>` with the approved endpoint, branch and public identity.
+   Verify the public branch tree matches the live tree. If it does not, or a
+   guard refuses, record the release as live but not synced; do not force, roll
+   back a healthy app, or push private refs. This is a main release step, not
+   a startup hook or an action for a feature worktree.
 
 Public source publication is separate from deployment. Run
 `.\deploy\Publish-PhotoHostSource.ps1` only after the owner explicitly approves
@@ -172,3 +301,37 @@ deferred to the next one.
 Keep deployment and installs inside the dedicated distro. Do not change global
 Windows or WSL settings, startup behavior, or unrelated services; preserve the
 app's existing configuration and library data.
+
+The optional Limited startup task (`PhotoHost startup`; see
+README, "Automatic start after a Windows reboot") are the owner's to register,
+change and remove. Agents do not register, unregister, start or stop them, test
+them with a reboot, or touch any other Windows or WSL startup setting. Create
+`/srv/photohost/boot-hold` in the distro (and delete it afterwards) so a restart
+during maintenance does not start the app. A deploy that changes
+`deploy/Start-PhotoHostOnBoot.ps1` or `deploy/PhotoHostStorage.ps1` is not live for
+the task until the owner exports a new bundle with `Register-PhotoHostStartup.ps1
+-PrepareTo <new folder>` in a non-elevated terminal, then uses `-PreparedScripts
+<folder> -ScriptsOnly` elevated; say so in the handoff. Elevated registration
+never invokes WSL or executes exported code. No elevated LAN task is installed:
+stale forwarding requires the owner-manual README procedure. Registration,
+refresh and removal must refuse foreign or modified same-named tasks.
+
+Put every new experiment and all agent-generated data on D:, never on C:. That
+includes isolated clones, database snapshots, datasets, evaluation and
+benchmark outputs, model candidates, test artifacts, and evidence or logs you
+keep. Get a directory with `sh deploy/work-dir.sh <name>` inside the distro: it
+prints `/mnt/d/PhotoHost/work/<name>` (`D:\PhotoHost\work\<name>` on Windows).
+Bind-mount it into containers. Do not keep such files in container layers,
+`/tmp`, `/srv/photohost`, or Windows worktree and session folders; only
+temporary files that the same command deletes may use `/tmp`. If the script
+refuses, D: is unavailable: stop and report rather than fall back to C:. Only
+automation locks and small ledgers stay under `/srv/photohost/run/<automation>/`.
+Never write into `D:\PhotoHost\originals`. Remove any image or container you
+build for an experiment when it ends, since Docker's storage stays on C:.
+SQLite works there in WAL mode but is slower than ext4, so batch commits and
+run read loops inside one transaction. Timings taken there do not represent
+production, which runs on ext4. To copy the live database there, hold
+one read transaction on the source for the whole backup: otherwise each live
+commit restarts the copy, which then rarely finishes while the app is busy.
+Production data (database, derived files, models, backups, Docker) stays where
+it is unless the owner decides otherwise.

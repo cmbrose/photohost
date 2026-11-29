@@ -1,5 +1,6 @@
 <script>
   import Icon from './Icon.svelte';
+  import { dateRangeLabel } from './dateRange.js';
 
   export let start = '';
   export let end = '';
@@ -10,12 +11,7 @@
   let draftStart = '';
   let draftEnd = '';
   let reversed = false;
-  const dateLabel = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeZone: 'UTC' });
-
-  function format(value) {
-    const day = new Date(`${value}T00:00:00Z`);
-    return Number.isNaN(day.getTime()) ? value : dateLabel.format(day);
-  }
+  $: rangeLabel = dateRangeLabel(start, end, month);
 
   function open() {
     draftStart = start;
@@ -32,10 +28,11 @@
 
   function apply(event) {
     event.preventDefault();
-    reversed = draftStart > draftEnd;
+    if (!draftStart && !draftEnd) return clear();
+    reversed = !!(draftStart && draftEnd && draftStart > draftEnd);
     if (reversed) return;
     picker.close();
-    onapply({ start_date: draftStart, end_date: draftEnd });
+    onapply({ ...(draftStart && { start_date: draftStart }), ...(draftEnd && { end_date: draftEnd }) });
   }
 
   function clear() {
@@ -44,17 +41,18 @@
   }
 </script>
 
-<button type="button" class="button subtle date-trigger" aria-haspopup="dialog" on:click={open}>
+<button type="button" class="button subtle date-trigger" aria-label={rangeLabel ? `Dates: ${rangeLabel}` : 'All dates'} aria-haspopup="dialog" on:click={open}>
   <Icon name="calendar" size={16}/>
-  {start && end ? (start === end ? format(start) : `${format(start)} – ${format(end)}`) : month || 'All dates'}
+  <span class="range-label">{rangeLabel || 'All dates'}</span><span class="compact-label">Dates</span>
 </button>
 
 <dialog bind:this={picker} aria-labelledby="date-range-title">
   <form on:submit={apply}>
     <h2 id="date-range-title">Date range</h2>
+    <p>Leave either date blank for an open-ended range.</p>
     <div class="date-fields">
-      <label>Start date <input type="date" required min="0001-01-01" max="9999-12-31" bind:value={draftStart} on:input={() => reversed = false}/></label>
-      <label>End date <input type="date" required min="0001-01-01" max="9999-12-31" bind:value={draftEnd} on:input={() => reversed = false}
+      <label>Start date <input type="date" min="0001-01-01" max="9999-12-31" bind:value={draftStart} on:input={() => reversed = false}/></label>
+      <label>End date <input type="date" min="0001-01-01" max="9999-12-31" bind:value={draftEnd} on:input={() => reversed = false}
         aria-invalid={reversed || undefined} aria-describedby={reversed ? 'date-range-error' : undefined}/></label>
     </div>
     {#if reversed}<p id="date-range-error" role="alert">End date must be on or after start date.</p>{/if}
@@ -68,6 +66,7 @@
 
 <style>
   .date-trigger { margin-left: auto; min-height: 36px; padding: 6px 10px; white-space: normal; }
+  .compact-label { display: none; }
   dialog {
     width: min(390px, calc(100% - 24px));
     padding: 20px;
@@ -81,7 +80,8 @@
   .date-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
   label { display: grid; gap: 5px; font-size: 12px; }
   input { width: 100%; min-width: 0; min-height: 44px; font-size: 16px; }
-  p { color: #9b6053; font-size: 12px; margin-bottom: 12px; }
+  p { font-size: 13px; margin: 8px 0; }
+  [role="alert"] { color: #9b6053; }
   .date-actions { display: flex; align-items: center; gap: 8px; }
   .date-actions button { min-height: 44px; }
   .date-actions .text-button { margin-right: auto; padding-inline: 8px; }
@@ -90,5 +90,11 @@
   }
   @media (max-width: 760px) {
     .date-trigger { min-height: 44px; }
+    :global(.timeline-toolbar) .date-trigger { margin-left: 0; gap: 5px; padding-inline: 8px; }
+    :global(.timeline-toolbar) .range-label { display: none; }
+    :global(.timeline-toolbar) .compact-label { display: inline; }
+  }
+  @media (max-width: 350px) {
+    :global(.timeline-toolbar) .date-trigger :global(svg) { display: none; }
   }
 </style>

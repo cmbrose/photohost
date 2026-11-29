@@ -345,6 +345,429 @@
         }
       }
     },
+    "/photos/api/memories/options": {
+      "get": {
+        "summary": "Options",
+        "operationId": "options_photos_api_memories_options_get",
+        "parameters": [
+          {
+            "name": "date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The viewer's calendar date; defaults to the server's.",
+              "title": "Date"
+            },
+            "description": "The viewer's calendar date; defaults to the server's."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/photos/api/memories": {
+      "get": {
+        "summary": "Memories",
+        "operationId": "memories_photos_api_memories_get",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "person_years",
+                "on_this_day",
+                "year_recap",
+                "family"
+              ],
+              "type": "string",
+              "title": "Mode"
+            }
+          },
+          {
+            "name": "person_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "person_years: the person to follow through the years.",
+              "title": "Person Id"
+            },
+            "description": "person_years: the person to follow through the years."
+          },
+          {
+            "name": "person_ids",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 8,
+              "description": "family: the people to include.",
+              "default": [],
+              "title": "Person Ids"
+            },
+            "description": "family: the people to include."
+          },
+          {
+            "name": "match",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "any",
+                "all"
+              ],
+              "type": "string",
+              "description": "family: any selected person (photos with more of them first), or all of them in one photo.",
+              "default": "any",
+              "title": "Match"
+            },
+            "description": "family: any selected person (photos with more of them first), or all of them in one photo."
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The viewer's calendar date, bounding all modes; defaults to the server's.",
+              "title": "Date"
+            },
+            "description": "The viewer's calendar date, bounding all modes; defaults to the server's."
+          },
+          {
+            "name": "window_days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 7,
+              "minimum": 0,
+              "description": "on_this_day: days either side of the date to include.",
+              "default": 3,
+              "title": "Window Days"
+            },
+            "description": "on_this_day: days either side of the date to include."
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 9998,
+                  "minimum": 1900
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "year_recap: the year; defaults to the latest complete year with photos.",
+              "title": "Year"
+            },
+            "description": "year_recap: the year; defaults to the latest complete year with photos."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "Most photos to select.",
+              "default": 60,
+              "title": "Limit"
+            },
+            "description": "Most photos to select."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/photos/api/memories/replace": {
+      "post": {
+        "summary": "Replace",
+        "description": "Read-only selection: exclusions apply to this request, never to library records.",
+        "operationId": "replace_photos_api_memories_replace_post",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "enum": [
+                "person_years",
+                "on_this_day",
+                "year_recap",
+                "family"
+              ],
+              "type": "string",
+              "title": "Mode"
+            }
+          },
+          {
+            "name": "person_id",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "person_years: the person to follow through the years.",
+              "title": "Person Id"
+            },
+            "description": "person_years: the person to follow through the years."
+          },
+          {
+            "name": "person_ids",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 8,
+              "description": "family: the people to include.",
+              "default": [],
+              "title": "Person Ids"
+            },
+            "description": "family: the people to include."
+          },
+          {
+            "name": "match",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "enum": [
+                "any",
+                "all"
+              ],
+              "type": "string",
+              "description": "family: any selected person (photos with more of them first), or all of them in one photo.",
+              "default": "any",
+              "title": "Match"
+            },
+            "description": "family: any selected person (photos with more of them first), or all of them in one photo."
+          },
+          {
+            "name": "date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The viewer's calendar date, bounding all modes; defaults to the server's.",
+              "title": "Date"
+            },
+            "description": "The viewer's calendar date, bounding all modes; defaults to the server's."
+          },
+          {
+            "name": "window_days",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 7,
+              "minimum": 0,
+              "description": "on_this_day: days either side of the date to include.",
+              "default": 3,
+              "title": "Window Days"
+            },
+            "description": "on_this_day: days either side of the date to include."
+          },
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "integer",
+                  "maximum": 9998,
+                  "minimum": 1900
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "year_recap: the year; defaults to the latest complete year with photos.",
+              "title": "Year"
+            },
+            "description": "year_recap: the year; defaults to the latest complete year with photos."
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 200,
+              "minimum": 1,
+              "description": "Most photos to select.",
+              "default": 60,
+              "title": "Limit"
+            },
+            "description": "Most photos to select."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MemoryEdits"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/photos/api/memories/suggestions": {
+      "get": {
+        "summary": "Suggestions",
+        "operationId": "suggestions_photos_api_memories_suggestions_get",
+        "parameters": [
+          {
+            "name": "date",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Date"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/photos/api/health": {
       "get": {
         "summary": "Health",
@@ -601,6 +1024,18 @@
             "description": "Match all place components; omitted or empty components match missing values."
           },
           {
+            "name": "exact_region",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Match a Places state group, including missing country or region, without requiring a city.",
+              "default": false,
+              "title": "Exact Region"
+            },
+            "description": "Match a Places state group, including missing country or region, without requiring a city."
+          },
+          {
             "name": "label_id",
             "in": "query",
             "required": false,
@@ -673,16 +1108,28 @@
             "in": "query",
             "required": false,
             "schema": {
-              "enum": [
-                "date",
-                "recently_labeled"
+              "anyOf": [
+                {
+                  "enum": [
+                    "date",
+                    "date_asc",
+                    "added",
+                    "added_asc",
+                    "updated",
+                    "recently_labeled",
+                    "album",
+                    "relevance"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
               ],
-              "type": "string",
-              "description": "Recently labeled requires exactly one selected person (person_id, person_ids or one search mention); newest face assignment, confirmation or manual person tag first. Undated historical assignments sort last.",
-              "default": "date",
+              "description": "Defaults to relevance for text, album position within an album, otherwise newest date taken. Non-relevance text sorts order the 300 closest matches. Recently labeled uses current visible people, limited to selected people when specified.",
               "title": "Sort"
             },
-            "description": "Recently labeled requires exactly one selected person (person_id, person_ids or one search mention); newest face assignment, confirmation or manual person tag first. Undated historical assignments sort last."
+            "description": "Defaults to relevance for text, album position within an album, otherwise newest date taken. Non-relevance text sorts order the 300 closest matches. Recently labeled uses current visible people, limited to selected people when specified."
           }
         ],
         "responses": {
@@ -1175,12 +1622,34 @@
       "get": {
         "summary": "Places",
         "operationId": "places_photos_api_places_get",
+        "parameters": [
+          {
+            "name": "include_junk",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Include Junk"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Successful Response",
             "content": {
               "application/json": {
                 "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
               }
             }
           }
@@ -1549,6 +2018,18 @@
             "description": "Match all place components; omitted or empty components match missing values."
           },
           {
+            "name": "exact_region",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Match a Places state group, including missing country or region, without requiring a city.",
+              "default": false,
+              "title": "Exact Region"
+            },
+            "description": "Match a Places state group, including missing country or region, without requiring a city."
+          },
+          {
             "name": "label_id",
             "in": "query",
             "required": false,
@@ -1621,16 +2102,28 @@
             "in": "query",
             "required": false,
             "schema": {
-              "enum": [
-                "date",
-                "recently_labeled"
+              "anyOf": [
+                {
+                  "enum": [
+                    "date",
+                    "date_asc",
+                    "added",
+                    "added_asc",
+                    "updated",
+                    "recently_labeled",
+                    "album",
+                    "relevance"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
               ],
-              "type": "string",
-              "description": "Recently labeled requires exactly one selected person (person_id, person_ids or one search mention); newest face assignment, confirmation or manual person tag first. Undated historical assignments sort last.",
-              "default": "date",
+              "description": "Defaults to relevance for text, album position within an album, otherwise newest date taken. Non-relevance text sorts order the 300 closest matches. Recently labeled uses current visible people, limited to selected people when specified.",
               "title": "Sort"
             },
-            "description": "Recently labeled requires exactly one selected person (person_id, person_ids or one search mention); newest face assignment, confirmation or manual person tag first. Undated historical assignments sort last."
+            "description": "Defaults to relevance for text, album position within an album, otherwise newest date taken. Non-relevance text sorts order the 300 closest matches. Recently labeled uses current visible people, limited to selected people when specified."
           }
         ],
         "responses": {
@@ -4017,6 +4510,18 @@
       },
       "FaceLabel": {
         "properties": {
+          "photo_face_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Photo Face Token"
+          },
           "person_id": {
             "anyOf": [
               {
@@ -4211,6 +4716,31 @@
         "additionalProperties": false,
         "type": "object",
         "title": "LabelUpdate"
+      },
+      "MemoryEdits": {
+        "properties": {
+          "keep_ids": {
+            "items": {
+              "type": "integer",
+              "exclusiveMinimum": 0.0
+            },
+            "type": "array",
+            "maxItems": 200,
+            "title": "Keep Ids"
+          },
+          "exclude_ids": {
+            "items": {
+              "type": "integer",
+              "exclusiveMinimum": 0.0
+            },
+            "type": "array",
+            "maxItems": 2000,
+            "title": "Exclude Ids"
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "title": "MemoryEdits"
       },
       "Merge": {
         "properties": {
@@ -4496,6 +5026,18 @@
       },
       "Split": {
         "properties": {
+          "photo_face_token": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Photo Face Token"
+          },
           "face_ids": {
             "items": {
               "type": "integer"

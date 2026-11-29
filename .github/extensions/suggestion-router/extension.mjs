@@ -3,7 +3,8 @@ import { execFile, spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { checkPins, deliver } from "./bridge.mjs";
+import { checkPins, deliver, deliverSuggestion, runMetadata } from "./bridge.mjs";
+import { residentAdmission } from "../../../deploy/bridge-admission.mjs";
 
 const exec = promisify(execFile);
 const cwd = process.cwd();
@@ -66,13 +67,20 @@ function run(command, input) {
   });
 }
 
+async function metadata({ command, input }) {
+  if (!checkPins(await configuration(), cwd, await branch(), session.sessionId)) {
+    return { resultType: "denied", textResultForLlm: "Suggestion router is not explicitly enabled for this resident session." };
+  }
+  return JSON.stringify(await runMetadata(command, input, run));
+}
+
 const session = await joinSession({
   tools: [{
     name: "photohost_suggestion_router_identity",
     description: "Read this resident session's suggestion-router pins. Does not enable or run the router.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
     handler: async () => ({ sdkSessionId: session.sessionId, workspacePath: cwd, branch: await branch(),
-      optInFile: configPath, enabledByDefault: false }),
+      optInFile: configPath, enabledByDefault: false, residentAdmission: residentAdmission(deliver, deliverSuggestion, checkPins, run, runMetadata, metadata, poll) }),
   }, {
     name: "photohost_suggestion_metadata",
     description: "Pinned router only: read or update suggestion metadata using the local constrained CLI. Read api/suggestion-router.md for payloads. No library writes, deployments or external task sends. Mutations require a run token; persist dispatch intent before sending or creating a session.",
@@ -81,12 +89,7 @@ const session = await joinSession({
       properties: { command: { type: "string", enum: commands }, input: { type: "object" } },
       required: ["command", "input"], additionalProperties: false,
     },
-    handler: async ({ command, input }) => {
-      if (!checkPins(await configuration(), cwd, await branch(), session.sessionId)) {
-        return { resultType: "denied", textResultForLlm: "Suggestion router is not explicitly enabled for this resident session." };
-      }
-      return JSON.stringify(await run(command, input));
-    },
+    handler: metadata,
   }],
 });
 

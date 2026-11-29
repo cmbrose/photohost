@@ -100,8 +100,11 @@ def test_face_label_upgrade_quarantines_inferences_and_keeps_explicit_overrides(
     db.executemany("INSERT INTO faces VALUES (?,?,0,0,0.5,0.5,0.9,1,'model')",
                    [(1, photo), (2, photo)])
     db.execute("INSERT INTO face_overrides VALUES (2,1)")
+    db.execute("DROP TRIGGER photo_face_label_updated")
+    db.execute("DROP TRIGGER photo_face_label_removed")
+    db.execute("DROP TABLE photo_face_confirmations")
     db.execute("DROP TABLE face_batch_label_events")
-    db.execute("DELETE FROM schema_migrations WHERE version IN (3,28,29)")
+    db.execute("DELETE FROM schema_migrations WHERE version IN (3,28,29,33)")
     db.execute("ALTER TABLE face_labels DROP COLUMN verified")
     db.executemany("INSERT INTO face_labels VALUES (?,1,?)", [(1, now), (2, now)])
     db.close()
@@ -110,6 +113,7 @@ def test_face_label_upgrade_quarantines_inferences_and_keeps_explicit_overrides(
     assert [tuple(row) for row in db.execute(
         "SELECT face_id,person_id,verified FROM face_labels ORDER BY face_id")] == [(1, 1, 0), (2, 1, 1)]
     assert not db.execute("SELECT 1 FROM face_batch_label_events").fetchone()
+    assert not db.execute("SELECT 1 FROM photo_face_confirmations").fetchone()
     db.close()
 
 
@@ -226,6 +230,53 @@ def test_label_times_track_worker_assignments_but_not_unrelated_changes(database
         with connect(role, database) as db:
             with pytest.raises(sqlite3.DatabaseError, match="authorized"):
                 db.execute("UPDATE face_label_times SET labeled_at='future'")
+
+
+def test_library_update_time_tracks_real_edits_not_worker_retries(database):
+    with connect("migrate", database) as seed, connect("sync", database) as sync, \
+            connect("worker", database) as worker, connect("api", database) as api:
+        pid = insert_photo(sync)
+        seed.execute("INSERT INTO people VALUES (1,1,'Example',NULL,0,?)", (utcnow(),))
+        seed.execute("INSERT INTO albums VALUES (1,1,'Example',NULL,?)", (utcnow(),))
+        old = "2001-01-01T00:00:00.000Z"
+        def stamp():
+            return seed.execute("SELECT library_updated_at FROM photos WHERE id=?", (pid,)).fetchone()[0]
+        for role, sql in [
+            (worker, "UPDATE photos SET junk_tier='triage' WHERE id=?"),
+            (api, "INSERT OR IGNORE INTO album_photos VALUES (1,?,0)"),
+            (api, "DELETE FROM album_photos WHERE photo_id=?"),
+            (api, "INSERT INTO photo_people VALUES (?,1,'2024-06-01T00:00:00Z')"),
+            (api, "DELETE FROM photo_people WHERE photo_id=?"),
+            (sync, "UPDATE photos SET original_state='purged' WHERE id=?"),
+        ]:
+            seed.execute("UPDATE photos SET library_updated_at=?", (old,))
+            role.execute(sql, (pid,))
+            assert stamp() > old
+        seed.execute("UPDATE photos SET library_updated_at=?", (old,))
+        worker.execute("UPDATE photos SET junk_tier='triage',junk_score=.6 WHERE id=?", (pid,))
+        assert stamp() == old
+        for role in (api, worker, sync):
+            with pytest.raises(sqlite3.DatabaseError, match="authorized"):
+                role.execute("UPDATE photos SET library_updated_at=?", (old,))
+
+
+def test_library_activity_upgrade_uses_recorded_history_not_migration_time(database):
+    with connect("migrate", database) as db:
+        for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger' "
+                                  "AND (name LIKE 'activity_%' OR name='guard_photo_insert_activity')").fetchall():
+            db.execute(f'DROP TRIGGER "{name}"')
+        db.execute("DROP INDEX ix_photos_added")
+        db.execute("DROP INDEX ix_photos_updated")
+        db.execute("ALTER TABLE photos DROP COLUMN library_updated_at")
+        db.execute("DELETE FROM schema_migrations WHERE version=32")
+        db.executemany("INSERT INTO photos(id,owner_id,sha256,ext,bytes,ingested_at) "
+                       "VALUES (?,1,?,'jpg',100,'2000-01-01T00:00:00Z')", [(1, 'a'*64), (2, 'b'*64)])
+        db.execute("INSERT INTO junk_decision_log(photo_id,decision,decided_at) "
+                   "VALUES (2,'cleared','2003-01-01T00:00:00Z')")
+    migrate(database)
+    with connect("api", database) as db:
+        assert [r[0] for r in db.execute("SELECT library_updated_at FROM photos ORDER BY id")] == [
+            "2000-01-01T00:00:00.000Z", "2003-01-01T00:00:00.000Z"]
 
 
 def test_label_time_upgrade_preserves_known_dates_and_leaves_unknown_history_undated(database):

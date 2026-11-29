@@ -25,7 +25,8 @@ test('place, date, and semantic search remain intersected', async ({ page }) => 
   await expect(toolbar).toContainText('1 matches');
   await toolbar.getByRole('button', { name: 'Filters', exact: true }).click();
   const filters = page.getByRole('dialog', { name: 'Photo filters' });
-  await expect(filters.getByLabel('Place').locator('option:checked')).toHaveText('Springfield, Illinois, United States');
+  await expect(filters.getByLabel('State or region').locator('option:checked')).toHaveText('Illinois, United States');
+  await expect(filters.getByRole('combobox', { name: 'City', exact: true }).locator('option:checked')).toHaveText('Springfield');
   await filters.getByLabel('Category').selectOption({ label: 'No matching photos' });
   await filters.getByRole('button', { name: 'Apply' }).click();
   await expect(toolbar).toContainText('0 matches');
@@ -38,6 +39,55 @@ test('place, date, and semantic search remain intersected', async ({ page }) => 
   const restored = direct.getByRole('dialog', { name: 'Photo filters' });
   await expect(restored.getByLabel('Category').locator('option:checked')).toHaveText('Category 9999');
   await direct.close();
+});
+
+test('phone place filters go from a state to a city or back to all places', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/photos/#library');
+  const toolbar = page.locator('.grid-toolbar');
+  const open = () => toolbar.getByRole('button', { name: 'Filters', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Photo filters' });
+  const state = dialog.getByLabel('State or region');
+  const city = dialog.getByRole('combobox', { name: 'City', exact: true });
+  const apply = dialog.getByRole('button', { name: 'Apply' });
+  await open();
+  await expect(city).toHaveCount(0);
+  await state.selectOption({ label: 'Illinois, United States' });
+  await expect(city.locator('option')).toHaveText(['All cities', 'Chicago', 'Springfield', 'Unknown city']);
+  await expect(dialog).toBeInViewport({ ratio: 1 });
+  await expect(apply).toBeInViewport({ ratio: 1 });
+  await apply.click();
+  await expect(toolbar).toContainText('5 photos');
+  await open();
+  await city.selectOption({ label: 'Unknown city' });
+  await apply.click();
+  await expect(toolbar).toContainText('2 photos');
+  await expect(page.locator('.photo-tile img[alt="Photo 4"]')).toBeVisible();
+  await page.reload();
+  await open();
+  await expect(city.locator('option:checked')).toHaveText('Unknown city');
+  await state.selectOption({ label: 'Unknown state or region, United States' });
+  await expect(city.locator('option:checked')).toHaveText('All cities');
+  await apply.click();
+  await expect(toolbar).toContainText('2 photos');
+  await expect(page.locator('.photo-tile img[alt="Photo 8"]')).toBeVisible();
+  await open();
+  await state.selectOption({ label: 'All places' });
+  await apply.click();
+  await expect(toolbar).toContainText('240 photos');
+});
+
+test('a partial location link keeps its wildcard country when reopened and applied', async ({ page }) => {
+  await page.goto('/photos/#library?region=Illinois');
+  const toolbar = page.locator('.grid-toolbar');
+  await expect(toolbar).toContainText('6 photos');
+  await toolbar.getByRole('button', { name: 'Filters', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Photo filters' });
+  await expect(dialog.getByLabel('State or region').locator('option:checked')).toHaveText('Illinois, All countries');
+  await dialog.getByRole('combobox', { name: 'City', exact: true }).selectOption({ label: 'Toronto' });
+  await dialog.getByRole('button', { name: 'Apply' }).click();
+  await expect(toolbar).toContainText('1 photos');
+  await expect(page.locator('.photo-tile img[alt="Photo 7"]')).toBeVisible();
 });
 
 test('Places drills down from states to cities and back', async ({ page }) => {

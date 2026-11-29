@@ -22,6 +22,7 @@ else
 fi
 source deploy/handover.sh
 source deploy/storage.sh
+source deploy/unavailable.sh
 route=$root/run/routing
 install -d -m 0755 "$root/run/health" "$route"
 install -d -m 0700 -o 1000 -g 1000 "$root/incidents" "$root/run/suggestion-router"
@@ -48,8 +49,7 @@ storage_path=${4:--}
 [[ $storage_path != - ]] || storage_path=
 ensure_originals_storage "$storage_path"
 if ! docker info >/dev/null 2>&1; then
-    nohup dockerd --data-root "$root/docker" --exec-root "$root/run/docker" --pidfile "$root/run/docker.pid" \
-        > "$root/logs/docker.log" 2>&1 < /dev/null 8>&- 9>&- &
+    start_dockerd
     for _ in {1..60}; do docker info >/dev/null 2>&1 && break; sleep 1; done
     docker info >/dev/null
 fi
@@ -60,6 +60,8 @@ if [[ -n ${3:-} && $3 != - ]] && ! grep -q '^PHOTOHOST_TZ=' "$root/.env"; then
 fi
 bash deploy/archive-logs.sh || echo "Warning: container log archive failed; continuing" >&2
 "${compose[@]}" build migrate worker sync
+source deploy/schema-preflight.sh
+stage_schema_preflight "$commit"
 
 id() { "${compose[@]}" ps -q "$1"; }
 drain() {
@@ -72,6 +74,19 @@ drain() {
     fi
 }
 up() { "${compose[@]}" up --no-build -d --no-deps "$@"; }
+# True when a running web container's published port refuses connections. A web container that is not
+# running is not "lost": `up` starts it with a fresh proxy. Retried briefly so a slow answer is not a loss.
+web_listener_lost() {
+    local port try
+    [[ -n $(id web) ]] || return 1
+    port=$("${compose[@]}" port web 8080 2>/dev/null) || return 0
+    port=${port##*:}
+    [[ $port =~ ^[0-9]+$ ]] || return 0
+    for try in 1 2 3; do
+        listener_answers "$port" && return 1
+        (( try == 3 )) || sleep 1
+    done
+}
 old=$(readlink "$route/active" || true)
 [[ -z $old || $old == api || $old == api-green ]] || die "Unrecognized active slot"
 next=api
@@ -107,12 +122,44 @@ if [[ -n $reason ]]; then
     fi
     echo "Maintenance start: $reason. Requests can be unavailable."
     flock -x -w 30 8 || die "A one-off database writer is busy"
+    # Ingress stays up through maintenance. With the API stopped it answers 503 with the maintenance
+    # page, so clients see a message instead of a refused connection. A recreate leaves a gap of a few
+    # seconds, so it happens only when the running ingress cannot serve this release as it is: a changed
+    # configuration (a file mount cannot be refreshed in place) or a lost published port.
+    ingress_changed=false
+    cmp -s deploy/nginx.conf "$root/run/ingress/nginx.conf" || ingress_changed=true
+    ingress_cid=$(id web)
+    if [[ -n $ingress_cid ]] && ! docker exec "$ingress_cid" cat /etc/nginx/conf.d/default.conf 2>/dev/null | cmp -s - deploy/nginx.conf; then
+        ingress_changed=true
+    fi
+    if [[ $ingress_changed == true ]]; then
+        # A configuration nginx rejects must not replace a working ingress. Nothing has been touched yet.
+        ingress_image=$("${compose[@]}" config --images web)
+        if docker image inspect "$ingress_image" >/dev/null 2>&1; then
+            nginx_check=$(docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL \
+                --security-opt no-new-privileges:true -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+                "$ingress_image" nginx -t 2>&1) || die "nginx rejects deploy/nginx.conf; the running ingress was not changed: $nginx_check"
+        fi
+    fi
     touch "$root/run/maintenance-required"
-    for svc in web api api-green worker sync; do drain "$svc"; done
-    "${compose[@]}" run --rm --no-deps -T migrate
     install -d "$root/run/ingress/tailscale"
     install -m 0644 deploy/nginx.conf "$root/run/ingress/nginx.conf"
     install -m 0644 deploy/tailscale/{nginx.conf,serve.json} "$root/run/ingress/tailscale/"
+    # The page is a courtesy: never let it block a start.
+    unavailable_install_assets deploy/maintenance/public || echo "Warning: maintenance page install failed; continuing" >&2
+    { if [[ $cold == true ]]; then unavailable_notice_default starting; else unavailable_notice_default updating; fi; } ||
+        echo "Warning: maintenance notice not written; continuing" >&2
+    # From here a failed start leaves ingress up, so say so instead of "being updated".
+    trap '(( $? == 0 )) || unavailable_notice_default failed || true' EXIT
+    # `up` leaves an unchanged container alone, but the published port can die while its container keeps
+    # running (see start_dockerd). A working ingress is kept; one that does not answer is recreated.
+    if [[ $ingress_changed != true ]] && web_listener_lost; then
+        echo "Ingress is running but its published port does not answer; recreating it." >&2
+        ingress_changed=true
+    fi
+    if [[ $ingress_changed == true ]]; then up --force-recreate web; else up web; fi
+    for svc in api api-green worker sync; do drain "$svc"; done
+    "${compose[@]}" run --rm --no-deps -T migrate
     up sync
 else
     [[ -n $(id "$old") ]] || die "Active API is missing; inspect before cutover"
@@ -143,15 +190,18 @@ printf '%s\n' "$fingerprint" > "$route/$next/infra"
     if [[ -f $root/pending ]]; then tail -n +3 "$root/pending"; else sed '/^deployed_at=/d;1d' "$root/deployed-commit"; fi
     echo "deployed_at=$(date -Is)"
 } > "$route/$next/marker"
-if [[ -n $reason ]]; then
+if [[ -n $reason && -n ${PHOTOHOST_TAILSCALE_HOST:-} ]]; then
+    # Docker cannot remove a namespace owner while another container still uses it.
+    drain tailscale
+    "${compose[@]}" rm -f tailscale
+    up --force-recreate tailscale-relay
+    up --force-recreate tailscale
+fi
+if [[ -n $reason ]] && web_listener_lost; then
+    # The ingress has been up since the start of maintenance. Restore a published port lost since then
+    # before readiness is judged, as the late recreate here used to.
+    echo "Ingress published port does not answer; recreating it." >&2
     up --force-recreate web
-    if [[ -n ${PHOTOHOST_TAILSCALE_HOST:-} ]]; then
-        # Docker cannot remove a namespace owner while another container still uses it.
-        drain tailscale
-        "${compose[@]}" rm -f tailscale
-        up --force-recreate tailscale-relay
-        up --force-recreate tailscale
-    fi
 fi
 port=$("${compose[@]}" port web 8080)
 local_url=http://127.0.0.1:${port##*:}
@@ -167,17 +217,17 @@ check_public() {
     fi
 }
 if [[ -n $reason ]]; then
-    # Old code must never be restored to traffic after DDL. Keep ingress down
-    # on failure and the maintenance latch set; recover forward.
+    # Old code must never be restored to traffic after DDL. Keep the maintenance latch set and recover
+    # forward. Ingress stays up serving the maintenance page: the stopped API is a refused upstream.
     point_to "$next" "$route/active"
     ready=false
     for _ in {1..60}; do if check_public; then ready=true; break; fi; sleep 1; done
     if [[ $ready != true ]]; then
-        drain web
         if [[ -n $old ]]; then point_to "$old" "$route/active"; else rm -- "$route/active"; fi
         die "Maintenance readiness failed; prior API remains stopped, recover forward"
     fi
 else
+    unavailable_install_assets deploy/maintenance/public || echo "Warning: maintenance page install failed; continuing" >&2
     if ! activate "$route" "$next" "$old"; then
         [[ $(readlink "$route/active") == "$old" ]] && drain "$next"
         die "Cutover failed; inspect route and retry"
@@ -202,4 +252,6 @@ if [[ -n $old && $old != "$next" ]]; then drain "$old"; fi
 drain worker
 up worker health-watch
 rm -f -- "$root/pending" "$root/run/maintenance-required"
+# A normal deploy leaves a notice the owner announced ahead of time; any start that took the app down ends it.
+[[ -z $reason ]] || unavailable_notice_clear
 echo "PhotoHost ready at http://localhost/photos ($next, $commit)"

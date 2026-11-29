@@ -15,7 +15,7 @@ from .models import FACE_VERSION, vector
 SPLIT_VERSION = "face-adapter:1"
 MAX_PER_PERSON = 200
 MAX_FACES = 12000
-SUPERVISION_VERSION = "face-supervision:2"
+SUPERVISION_VERSION = "face-supervision:3"
 WEAK_GROUP_MASS = .25
 DIRECT_SOURCES = {"individual", "preview", "selected_face"}
 
@@ -202,9 +202,14 @@ def training_sample(rows, labels, splits, train, direct, reserved_clusters=()):
     protected = {clusters[i] for i in np.flatnonzero((splits >= 3) & direct)}
     protected.update(reserved_clusters)
     by_person = {}
+    context_unknown = []
     for i, row in enumerate(rows):
-        if (row["supervision"] == "inherited" and splits[i] < 3 and clusters[i] is not None
-                and clusters[i] not in protected and labels[i] >= 0):
+        if splits[i] >= 3 or (clusters[i] is not None and clusters[i] in protected):
+            continue
+        if row["supervision"] == "photo_context" and labels[i] < 0:
+            context_unknown.append(i)
+        elif labels[i] >= 0 and (row["supervision"] == "photo_context" or
+                                  (row["supervision"] == "inherited" and clusters[i] is not None)):
             by_person.setdefault(labels[i], []).append(i)
     selected = []
     for person in np.unique(labels[train]):
@@ -215,10 +220,15 @@ def training_sample(rows, labels, splits, train, direct, reserved_clusters=()):
         if weak and len(keep) < MAX_PER_PERSON:
             selected.extend(rng.choice(weak, min(len(weak), MAX_PER_PERSON - len(keep)), replace=False))
     background = np.flatnonzero((splits < 3) & direct & (labels < 0))
-    selected.extend(rng.choice(background, min(len(background), MAX_PER_PERSON), replace=False))
+    keep = rng.choice(background, min(len(background), MAX_PER_PERSON), replace=False)
+    selected.extend(keep)
+    if len(keep) and context_unknown and len(keep) < MAX_PER_PERSON:
+        selected.extend(rng.choice(context_unknown, min(len(context_unknown), MAX_PER_PERSON - len(keep)), replace=False))
     selected = np.array(sorted(selected), dtype=int)
-    counts = Counter((labels[i], clusters[i]) for i in selected if not direct[i])
-    quality = np.array([1. if direct[i] else WEAK_GROUP_MASS / counts[labels[i], clusters[i]] for i in selected])
+    def evidence_group(i):
+        return ("photo", rows[i]["photo_id"]) if rows[i]["supervision"] == "photo_context" else (labels[i], clusters[i])
+    counts = Counter(evidence_group(i) for i in selected if not direct[i])
+    quality = np.array([1. if direct[i] else WEAK_GROUP_MASS / counts[evidence_group(i)] for i in selected])
     return selected, quality
 
 
@@ -236,7 +246,7 @@ def experiment(rows, *, minimum_holdout_faces=10):
     input_counts = Counter(row["supervision"] for row in rows)
     reserved_clusters = {row["cluster_id"] for row in rows if row["supervision"] == "reserved_family"}
     usable = [(row, family) for row, family in zip(rows, families)
-              if row["supervision"] in DIRECT_SOURCES or row["supervision"] == "inherited"]
+              if row["supervision"] in DIRECT_SOURCES or row["supervision"] in ("inherited", "photo_context")]
     if not usable:
         raise ValueError("No usable faces with documented supervision")
     rows, families = zip(*usable)
@@ -318,7 +328,7 @@ def experiment(rows, *, minimum_holdout_faces=10):
         "candidate_test": candidate_test, "candidate_test_pairs": candidate_test_pairs,
         "passes_safety_gate": not reasons, "rejection_reasons": reasons, "activated": False,
         "limitations": [
-            "Only directly reviewed faces enter the gallery, validation and test. Group-inherited labels are training-only.",
+            "Only directly reviewed faces enter the adapter gallery, validation and test. Group-inherited and photo-context labels are training-only.",
             "Label provenance does not prove a sample is independent, unbiased or authorized for another look; respect private study reservations.",
             "Verified unknowns train zero identity targets; rejected identities are also checked in holdouts.",
             "Capture-day and duplicate-group holdouts reduce but cannot eliminate correlated photos.",
@@ -353,6 +363,8 @@ def labeled_rows(db, limit=MAX_FACES + 1):
     if not data:
         return data
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    contextual = ({r[0] for r in db.execute("SELECT face_id FROM photo_face_confirmations WHERE superseded_at IS NULL")}
+                  if "photo_face_confirmations" in tables else set())
     corrections = {}
     if "face_correction_events" in tables:
         for face, person, source in db.execute("SELECT face_id,new_person_id,source FROM face_correction_events ORDER BY id"):
@@ -391,6 +403,8 @@ def labeled_rows(db, limit=MAX_FACES + 1):
         if (r["overridden"] and correction and correction[0] == person
                 and correction[1] in ("picker_v1", "face_check_v1")):
             source = "individual"
+        if face in contextual:
+            source = "photo_context"
         r["supervision"] = "reserved_family" if r["photo_id"] in reserved_photos else source
         r["family_key"] = families[r["photo_id"]]
     return data

@@ -18,7 +18,7 @@ from pydantic import Field, ValidationError
 
 from contracts import connect, transaction, utcnow
 from contracts.store import data_root
-from .suggestions import Input, Text, OWNERS, STAGES, TERMINAL, detail, event, find, now_plus, previous
+from .suggestions import Input, Text, OWNERS, STAGES, TERMINAL, detail, event, find, now_plus, previous, wake_signal
 
 class Run(Input):
     token: str = Field(min_length=16, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
@@ -99,7 +99,7 @@ def inbox(db, owner, after=0, dispatch_after=0):
         "SELECT s.* FROM v_suggestions s LEFT JOIN suggestion_work w "
         "ON w.suggestion_id=s.id AND w.generation=s.generation WHERE s.owner_id=? AND s.id>? AND "
         "(w.suggestion_id IS NULL OR s.owner_revision>w.input_revision OR "
-        "(s.status NOT IN ('closed','withdrawn','completed','not_planned','duplicate') AND w.next_check_at<=?)) "
+        "(s.status NOT IN ('closed','withdrawn','completed','not_planned','duplicate','needs_you') AND w.next_check_at<=?)) "
         "ORDER BY s.id LIMIT 26", (owner, after, utcnow())).fetchall()
     pending = db.execute(
         "SELECT d.* FROM suggestion_dispatches d JOIN suggestions s ON s.id=d.suggestion_id "
@@ -252,16 +252,19 @@ def record_receipt(db, owner, value):
                 "send_permitted": value.state == "sending"}
 
 
-def wake(db, revision):
+def wake(db, owner):
     with transaction(db):
         run = db.execute("SELECT lease_until FROM suggestion_dispatches WHERE operation_key='router-run'").fetchone()
         if run and run["lease_until"] and run["lease_until"] > utcnow():
             return {"send_permitted": False}
         if db.execute("SELECT 1 FROM suggestion_dispatches WHERE kind='wake' AND state IN ('sending','accepted','uncertain') LIMIT 1").fetchone():
             return {"send_permitted": False}
-        key = f"wake-{revision}-{uuid.uuid4().hex}"
+        level, revision, due = wake_signal(db, owner)
+        if not revision and not due:
+            return {"send_permitted": False}
+        key = f"wake-{level}-{uuid.uuid4().hex}"
         db.execute("INSERT INTO suggestion_dispatches(operation_key,input_revision,kind,state,attempts,created_at,updated_at) "
-                   "VALUES (?,?,'wake','sending',1,?,?)", (key, revision, utcnow(), utcnow()))
+                   "VALUES (?,?,'wake','sending',1,?,?)", (key, level, utcnow(), utcnow()))
         return {"send_permitted": True, "operation_key": key}
 
 
@@ -334,7 +337,7 @@ def execute(db, owner, command, payload, run_root):
     if command == "wake":
         if set(payload) != {"revision"} or type(payload["revision"]) is not int or payload["revision"] < 0:
             raise HTTPException(422, "Provide a nonnegative wake revision.")
-        return wake(db, payload["revision"])
+        return wake(db, owner)
     if command == "wake_receipt":
         if set(payload) != {"operation_key", "state"}:
             raise HTTPException(422, "Provide the exact wake operation key and state.")

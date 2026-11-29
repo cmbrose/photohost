@@ -3,6 +3,115 @@ import { mockPeople } from './people-fixture.js';
 
 test.use({ locale: 'en-US' });
 
+test('phone Timeline keeps dates, sort and filters on one row as results change', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/photos/#library');
+  const bar = page.locator('.grid-toolbar');
+  const dates = bar.getByRole('button', { name: /dates/i });
+  const sort = bar.getByRole('combobox', { name: 'Sort photos' });
+  const filters = bar.getByRole('button', { name: 'Filters', exact: true });
+  const checkRow = async () => {
+    const boxes = [];
+    for (const control of [dates, sort, filters]) {
+      await expect(control).toBeInViewport({ ratio: 1 });
+      const box = await control.boundingBox();
+      expect(box.width).toBeGreaterThanOrEqual(44);
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      boxes.push(box);
+    }
+    expect(new Set(boxes.map(box => box.y)).size).toBe(1);
+    expect(boxes[0].x + boxes[0].width).toBeLessThanOrEqual(boxes[1].x);
+    expect(boxes[1].x + boxes[1].width).toBeLessThanOrEqual(boxes[2].x);
+    return boxes.map(({ x, width }) => ({ x, width }));
+  };
+  await expect(bar).toContainText('240 photos');
+  const initialRow = await checkRow();
+  await dates.click();
+  const picker = page.getByRole('dialog', { name: 'Date range' });
+  await picker.getByLabel('Start date').fill('2024-12-01');
+  await picker.getByLabel('End date').fill('2024-12-03');
+  await picker.getByRole('button', { name: 'Apply' }).click();
+  await expect(bar.getByText(/2024-12-01 – 2024-12-03/)).toBeVisible();
+  await sort.selectOption('recently_labeled');
+  await filters.click();
+  const dialog = page.getByRole('dialog', { name: 'Photo filters' });
+  await dialog.getByLabel('Visibility').selectOption('junk');
+  await dialog.getByRole('button', { name: 'Apply' }).click();
+  await expect(page.getByRole('heading', { name: 'No photos', exact: true })).toBeVisible();
+  await expect(sort).toHaveValue('recently_labeled');
+  expect(await checkRow()).toEqual(initialRow);
+});
+
+test('phone photo grids share sorting without losing their search or album context', async ({ page, request }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const sort = page.getByRole('combobox', { name: 'Sort photos' });
+  const common = ['Date taken: newest', 'Date taken: oldest', 'Date added: newest', 'Date added: oldest', 'Last updated', 'Recently labeled'];
+  const checkChoices = async (...extra) => {
+    await expect(sort.locator('option')).toHaveText([...extra, ...common]);
+    await expect(sort).toBeInViewport({ ratio: 1 });
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  };
+  await page.goto('/photos/#library');
+  await checkChoices();
+  for (const value of ['date_asc', 'added', 'added_asc', 'updated', 'recently_labeled']) {
+    await sort.selectOption(value);
+    await expect(sort).toHaveValue(value);
+    await expect(page.locator('.photo-tile img').first()).toBeInViewport();
+    await expect(page.locator('.month-heading').first()).toHaveCount(value === 'date_asc' ? 1 : 0);
+  }
+  const search = page.getByRole('textbox', { name: 'Search photos' });
+  await search.fill('sunset');
+  await search.press('Enter');
+  await checkChoices('Best match');
+  await expect(sort).toHaveValue('recently_labeled');
+  await sort.selectOption('relevance');
+  await expect(page.locator('.photo-tile img').first()).toHaveAttribute('alt', 'Photo 1');
+  await sort.selectOption('date_asc');
+  await expect(page.locator('.photo-tile img').first()).toHaveAttribute('alt', 'Photo 221');
+  await expect(sort).toBeInViewport({ ratio: 1 });
+  await page.screenshot({ path: testInfo.outputPath('text-search-oldest-390.png') });
+  await page.reload();
+  await expect(sort).toHaveValue('date_asc');
+  await page.goBack();
+  await expect(sort).toHaveValue('relevance');
+
+  await page.goto('/photos/#places');
+  await page.getByRole('button', { name: 'Open state Illinois, United States' }).click();
+  await page.getByRole('button', { name: 'Open city Springfield, United States' }).click();
+  await checkChoices();
+  await sort.selectOption('added_asc');
+  await expect(page.locator('.photo-tile img')).toHaveCount(2);
+
+  await page.goto('/photos/#categories');
+  await page.locator('.collection-card .collection-cover').first().click();
+  await checkChoices();
+  await sort.selectOption('updated');
+  await expect(sort).toHaveValue('updated');
+  await page.goto('/photos/#status');
+  await page.getByRole('button', { name: /Browse purged/ }).click();
+  await checkChoices();
+  await sort.selectOption('recently_labeled');
+  await expect(page.getByRole('heading', { name: 'No photos', exact: true })).toBeVisible();
+  await page.goto('/photos/#face-backlog?cluster_id=1');
+  await checkChoices();
+  const album = await (await request.post('/photos/api/albums', { data: { name: 'Sort choices fixture' } })).json();
+  try {
+    await request.post(`/photos/api/albums/${album.id}/photos`, { data: { photo_ids: [3, 1] } });
+    await page.goto('/photos/#albums');
+    await page.locator('.collection-card').filter({ hasText: 'Sort choices fixture' }).getByRole('button').first().click();
+    await checkChoices('Album order');
+    await expect(sort).toHaveValue('album');
+    const first = page.locator('.photo-tile img').first();
+    await expect(first).toHaveAttribute('alt', 'Photo 3');
+    await sort.selectOption('date_asc');
+    await expect(first).toHaveAttribute('alt', 'Photo 1');
+    await sort.selectOption('album');
+    await expect(first).toHaveAttribute('alt', 'Photo 3');
+  } finally {
+    await request.delete(`/photos/api/albums/${album.id}`);
+  }
+});
+
 test('a visible timeline thumbnail recovers after a five-second cutover without reloading', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   let path, started;
@@ -213,6 +322,45 @@ test('People opens a person who shares a name as the same search page by id at 3
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test('phone Timeline replaces a month with either date bound and restores it from history', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/photos/#library?month=2024-12');
+  const toolbar = page.locator('.grid-toolbar');
+  const dates = toolbar.getByRole('button', { name: /Dates/i });
+  const picker = page.getByRole('dialog', { name: 'Date range' });
+  const start = picker.getByLabel('Start date');
+  const end = picker.getByLabel('End date');
+  const apply = picker.getByRole('button', { name: 'Apply' });
+  await dates.click();
+  await expect(start).toHaveValue('2024-12-01');
+  await expect(end).toHaveValue('2024-12-31');
+  await start.fill('2024-12-19');
+  await end.fill('');
+  await expect(apply).toBeInViewport({ ratio: 1 });
+  await apply.click();
+  await expect(page).toHaveURL(/#library\?start_date=2024-12-19$/);
+  await expect(dates).toHaveAccessibleName('Dates: From Dec 19, 2024');
+  await expect(toolbar.locator('.grid-count')).toHaveText('2 photos · From Dec 19, 2024');
+  await dates.click();
+  await start.fill('');
+  await end.fill('2024-01-03');
+  await apply.click();
+  await expect(page).toHaveURL(/#library\?end_date=2024-01-03$/);
+  await expect(toolbar.locator('.grid-count')).toHaveText('3 photos · Until Jan 3, 2024');
+  await expect(page.getByRole('button', { name: 'Return to Timeline · From Dec 19, 2024' })).toBeVisible();
+  await page.reload();
+  await expect(dates).toHaveAccessibleName('Dates: Until Jan 3, 2024');
+  await dates.click();
+  await expect(start).toHaveValue('');
+  await expect(end).toHaveValue('2024-01-03');
+  await end.fill('');
+  await apply.click();
+  await expect(page).toHaveURL(/#library$/);
+  await expect(toolbar.locator('.grid-count')).toHaveText('240 photos');
+  await page.goBack();
+  await expect(toolbar.locator('.grid-count')).toHaveText('3 photos · Until Jan 3, 2024');
+});
+
 for (const width of [1280, 360]) {
   test(`timeline date range applies and resets at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 800 });
@@ -327,7 +475,7 @@ for (const width of [1280, 390]) {
 
 for (const width of [1280, 390]) {
   for (const addition of ['word', 'person']) {
-    test(`editing a recently labeled search with another ${addition} reconciles sorting at ${width}px`, async ({ page }, testInfo) => {
+    test(`editing a recently labeled search with another ${addition} preserves sorting at ${width}px`, async ({ page }, testInfo) => {
       await page.setViewportSize({ width, height: 844 });
       const photos = (await (await page.request.get('/photos/api/photos?limit=2')).json()).items;
       const initialQuery = '@"Sort Browser"';
@@ -338,17 +486,14 @@ for (const width of [1280, 390]) {
         const q = values.get('q');
         const recent = values.get('sort') === 'recently_labeled';
         requests.push(Object.fromEntries(values));
-        if (q === editedQuery && recent) return route.fulfill({ status: 422, json: { detail: addition === 'word'
-          ? 'Recently labeled is available for person searches without other words.'
-          : 'Recently labeled requires exactly one person.' } });
         const broadened = q === editedQuery;
-        const sort = broadened && addition === 'word' ? 'relevance' : recent ? 'recently_labeled' : 'date';
+        const sort = recent ? 'recently_labeled' : broadened && addition === 'word' ? 'relevance' : 'date';
         return route.fulfill({ json: {
           items: broadened && addition === 'person' ? [] : recent ? [...photos].reverse() : photos,
           total: broadened && addition === 'person' ? 0 : photos.length,
           people: [{ id: 1, name: 'Sort Browser' }, ...(broadened && addition === 'person' ? [{ id: 2, name: 'Other Browser' }] : [])],
           text: broadened && addition === 'word' ? 'beach' : '', sort,
-          sorts: broadened ? [sort] : ['date', 'recently_labeled'],
+          sorts: [...(broadened && addition === 'word' ? ['relevance'] : []), 'date', 'recently_labeled'],
         } });
       });
       const fixedFilters = { start_date: '2024-01-01', end_date: '2024-12-31', visibility: 'all', original_state: 'present' };
@@ -363,10 +508,10 @@ for (const width of [1280, 390]) {
       await expect(page.locator('.spinner')).toHaveCount(0);
       await expect(page.getByRole('alert')).toHaveCount(0);
       await expect(page.locator('.grid-toolbar')).toContainText(addition === 'person' ? '0 matches' : '2 matches');
-      await expect(sort).toHaveCount(0);
-      await expect.poll(() => new URLSearchParams(new URL(page.url()).hash.split('?')[1]).has('sort')).toBe(false);
-      expect(requests.at(-1)).toMatchObject({ ...fixedFilters, q: editedQuery });
-      expect(requests.filter(request => request.q === editedQuery).every(request => !request.sort)).toBe(true);
+      await expect(sort).toHaveValue('recently_labeled');
+      expect(requests.filter(request => request.q === editedQuery)).toEqual([
+        expect.objectContaining({ ...fixedFilters, q: editedQuery, sort: 'recently_labeled' }),
+      ]);
       if (addition === 'person') await expect(page.getByRole('heading', { name: 'No matching photos' })).toBeVisible();
       else await expect(page.locator('.photo-tile img').first()).toBeInViewport();
       await expect(search).toBeInViewport();
@@ -387,7 +532,7 @@ for (const width of [1280, 390]) {
       await expect(page.locator('.photo-tile img').first()).toHaveAttribute('alt', `Photo ${photos.at(-1).id}`);
       await page.goForward();
       await expect(search).toHaveValue(editedQuery);
-      await expect(sort).toHaveCount(0);
+      await expect(sort).toHaveValue('recently_labeled');
     });
   }
 }
@@ -455,7 +600,7 @@ test('edited searches retain unknown and ambiguous name errors at 390px', async 
     await expect(page.getByRole('alert')).toContainText(detail);
     expect(requests.length).toBe(before + 1);
     expect(requests.at(-1)).toMatchObject({ q });
-    expect(requests.at(-1).sort).toBeUndefined();
+    expect(requests.at(-1).sort).toBe('recently_labeled');
     await expect(page.getByRole('alert')).toBeInViewport();
   }
   await page.screenshot({ path: testInfo.outputPath('ambiguous-name-390.png') });
@@ -621,37 +766,62 @@ test('an older settings request cannot replace the current labels', async ({ pag
   }
 });
 
-test('page timing beacons report cold load and in-app views with only fixed fields', async ({ page }) => {
+for (const paintBeforeNavigation of [true, false]) {
+test(`page timing beacons report cold load and in-app views with only fixed fields (${paintBeforeNavigation ? 'pair painted first' : 'navigation first'})`, async ({ page }) => {
   const beacons = [];
   page.on('request', request => {
     const url = new URL(request.url());
     if (url.pathname === '/photos/api/client-timing') beacons.push(Object.fromEntries(url.searchParams));
   });
-  const painted = () => beacons.filter(beacon => beacon.m !== 'ttfb');
+  const navigation = () => beacons.filter(beacon => beacon.m === 'load' || beacon.m === 'view');
   await page.goto('/photos/');
   await expect(page.locator('.photo-tile').first()).toBeVisible();
-  await expect.poll(() => painted().length).toBe(1);
+  await expect.poll(() => navigation().length).toBe(1);
   await page.getByRole('button', { name: 'Places', exact: true }).first().click();
   await expect(page.getByRole('heading', { name: 'Places' })).toBeVisible();
-  await expect.poll(() => painted().length).toBe(2);
+  await expect.poll(() => navigation().length).toBe(2);
   // Pages that load their own data in a child component are not timed by navigation.
+  let releaseImages;
+  const images = new Promise(resolve => { releaseImages = resolve; });
+  let imageRequests = 0;
+  let imageResponses = 0;
+  await page.route('**/photos/media/original/**', async route => {
+    imageRequests++;
+    await images;
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"/>' });
+    imageResponses++;
+  });
   await page.goto('about:blank');
-  await page.goto('/photos/#duplicate-preview');
+  await page.goto('/photos/#duplicate-preview', { waitUntil: 'domcontentloaded' });
   await expect(page.getByRole('heading', { name: 'Review duplicates' })).toBeVisible();
-  await page.getByRole('button', { name: 'Places', exact: true }).first().click();
+  await expect.poll(() => imageRequests).toBeGreaterThanOrEqual(2);
+  try {
+    if (paintBeforeNavigation) {
+      releaseImages();
+      await expect.poll(() => beacons.filter(beacon => beacon.m === 'pair').length).toBe(1);
+    }
+    await page.getByRole('button', { name: 'Places', exact: true }).first().click();
+  } finally {
+    releaseImages();
+  }
   await expect(page.getByRole('heading', { name: 'Places' })).toBeVisible();
-  await expect.poll(() => painted().length).toBe(3);
-  expect(painted()).toEqual([
+  await expect.poll(() => imageResponses).toBe(imageRequests);
+  await expect.poll(() => navigation().length).toBe(3);
+  expect(navigation()).toEqual([
     { m: 'load', v: expect.stringMatching(/^\d+$/), page: 'library', f: '0' },
     { m: 'view', v: expect.stringMatching(/^\d+$/), page: 'places', f: '0' },
     { m: 'view', v: expect.stringMatching(/^\d+$/), page: 'places', f: '0' },
   ]);
+  expect(beacons.filter(beacon => beacon.m === 'pair')).toEqual(paintBeforeNavigation ? [
+    { m: 'pair', v: expect.stringMatching(/^\d+$/), page: 'duplicate-preview', f: '0' },
+  ] : []);
   // Each document load also reports its HTML time to first byte, once.
   expect(beacons.filter(beacon => beacon.m === 'ttfb')).toEqual([
     { m: 'ttfb', v: expect.stringMatching(/^\d+$/), page: 'library', f: '0' },
     { m: 'ttfb', v: expect.stringMatching(/^\d+$/), page: 'duplicate-preview', f: '0' },
   ]);
 });
+}
 
 test('returning after a long background warms the connection once and reports its round trip', async ({ page }) => {
   await page.addInitScript(() => {

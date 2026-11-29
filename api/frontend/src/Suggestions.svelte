@@ -10,7 +10,7 @@
 
   const pageNames = {
     library: 'Timeline', people: 'People', places: 'Places', categories: 'Categories',
-    albums: 'Albums', triage: 'Triage', contribute: 'Help improve', changelog: 'Changelog', sources: 'Sources',
+    albums: 'Albums', memories: 'Memories', triage: 'Triage', contribute: 'Help improve', changelog: 'Changelog', sources: 'Sources',
     status: 'Status', settings: 'Settings', 'face-backlog': 'Unknown face backlog', 'additional-groups': 'Additional face groups',
     'face-check': 'Check face matches', 'face-proposals': 'Identify unnamed faces', 'blind-faces': 'Blind face review', 'duplicate-preview': 'Review duplicates',
   };
@@ -564,6 +564,8 @@
   @media (max-width:760px) {
     .suggestion-page { padding-bottom: max(20px, env(safe-area-inset-bottom)); }
     .new-suggestion, .suggestion-card { padding: 14px; }
+    .new-suggestion .suggestion-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; }
+    .new-suggestion .suggestion-toolbar .button { margin-left: 0; padding: 8px; }
   }
   @media (max-height:600px) {
     .thread-history { height: 100px; }

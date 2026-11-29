@@ -67,6 +67,7 @@
     font-size: 10px; padding: 4px 9px; min-height: 26px;
   }
 }
+.timeline-date-summary { display: none; }
 /* Keep navigation focusability in sync with visibility, including on resize. */
 aside nav button { transition-property: background-color, color; }
 @media (max-width:760px) {
@@ -76,6 +77,12 @@ aside nav button { transition-property: background-color, color; }
   aside:not(.mobile-open) { visibility: hidden; }
   nav button { min-height: 44px; font-size: 14px; }
   .topbar, .page-heading, .grid-toolbar { flex-shrink: 0; }
+  .timeline-toolbar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 4px 6px; max-width: 32rem; padding-inline: 15px; }
+  .timeline-toolbar .grid-count { grid-column: 1 / -1; color: #5d6c51; }
+  .timeline-date-summary { display: inline; }
+  .timeline-toolbar .photo-sort > span { display: none; }
+  .timeline-toolbar .photo-sort select { width: 100%; padding-inline: 6px; }
+  .timeline-toolbar .filter-trigger { grid-column: 3; }
   .search-box, .search-box input { min-width: 0; }
   .search-box { min-height: 44px; }
   .search-box input { font-size: 16px; }

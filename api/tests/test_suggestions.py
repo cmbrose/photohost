@@ -219,11 +219,11 @@ def test_dispatch_receipts_do_not_repeat_uncertain_effects(store):
 
 def test_run_fencing_wake_coalescing_and_recovery(store):
     client, agent, path, _ = store
-    revision = create(client)["suggestion"]["revision"]
-    claim = wake(agent, revision)
+    create(client)
+    claim = wake(agent, 1)
     assert claim["send_permitted"]
     wake_receipt(agent, claim["operation_key"], "uncertain")
-    assert not wake(agent, revision)["send_permitted"]
+    assert not wake(agent, 1)["send_permitted"]
     begin(agent, TOKEN)
     with pytest.raises(HTTPException):
         begin(agent, "other-router-token")
@@ -232,6 +232,76 @@ def test_run_fencing_wake_coalescing_and_recovery(store):
     with pytest.raises(HTTPException):
         finish(agent, TOKEN)
     assert client.get(BASE).json()["router"]["state"] == "ready"
+
+
+def attention(client):
+    signal = client.get(BASE + "/attention").json()
+    return signal["revision"], signal["due"]
+
+
+def test_a_pending_question_does_not_wake_the_router_until_the_owner_answers(store):
+    client, agent, path, root = store
+    identifier = create(client)["suggestion"]["id"]
+    begin(agent, TOKEN)
+    question = update(agent, identifier, stage="needs_you", text="Which screen?")
+    finish(agent, TOKEN)
+    with connect("migrate", path) as db:
+        db.execute("UPDATE suggestion_work SET next_check_at=? WHERE suggestion_id=?", (now_plus(-1), identifier))
+    assert attention(client) == (0, False)
+    assert execute(agent, 1, "inbox", {}, root)["items"] == []
+    assert not execute(agent, 1, "wake", {"revision": 0}, root)["send_permitted"]
+    answer = action(client, question, "answer_unknown", question_id=question["suggestion"]["question_id"]).json()
+    assert attention(client)[0] == answer["suggestion"]["revision"]
+    assert [item["id"] for item in execute(agent, 1, "inbox", {}, root)["items"]] == [identifier]
+    assert execute(agent, 1, "wake", {"revision": answer["suggestion"]["revision"]}, root)["send_permitted"]
+
+
+def test_due_work_wakes_the_router_once_rather_than_on_every_poll(store):
+    client, agent, path, root = store
+    identifier = create(client)["suggestion"]["id"]
+    begin(agent, TOKEN)
+    update(agent, identifier)
+    finish(agent, TOKEN)
+
+    def wake_and_run(work=lambda: None):
+        # The bridge's revision is advisory; the server records its own watermark.
+        claim = execute(agent, 1, "wake", {"revision": 10**9}, root)
+        assert claim["send_permitted"]
+        wake_receipt(agent, claim["operation_key"], "accepted")
+        begin(agent, TOKEN)
+        work()
+        finish(agent, TOKEN)
+        for _ in range(3):
+            assert attention(client) == (0, False)
+            assert not execute(agent, 1, "wake", {"revision": 0}, root)["send_permitted"]
+        return claim["operation_key"]
+
+    def later(claim, sql, *parameters):
+        # Time passes: the claimed run started a minute ago and set a time that is now due.
+        with connect("migrate", path) as db:
+            db.execute("UPDATE suggestion_dispatches SET created_at=? WHERE operation_key=?", (now_plus(-60), claim))
+            db.execute(sql, (now_plus(-1), *parameters))
+        assert attention(client) == (0, True)
+
+    def retry():
+        update(agent, identifier)
+        row = find(agent, 1, identifier)
+        prepare_dispatch(agent, 1, Dispatch(token=TOKEN, suggestion_id=identifier, generation=1,
+            assignment_key=row["assignment_key"], input_revision=row["owner_revision"], operation_key="retry", kind="assignment"))
+        record_receipt(agent, 1, Receipt(token=TOKEN, operation_key="retry", state="sending"))
+        record_receipt(agent, 1, Receipt(token=TOKEN, operation_key="retry", state="failed", error_code="definitely_unsent"))
+
+    with connect("migrate", path) as db:
+        db.execute("UPDATE suggestion_work SET next_check_at=? WHERE suggestion_id=?", (now_plus(-1), identifier))
+    assert attention(client) == (0, True)
+    later(wake_and_run(), "UPDATE suggestion_work SET next_check_at=? WHERE suggestion_id=?", identifier)
+    wake_and_run()
+    revision = client.get(f"{BASE}/{identifier}").json()["suggestion"]["revision"]
+    message = client.post(f"{BASE}/{identifier}/messages", json={
+        "text": "One more detail.", "request_key": "detail", "expected_revision": revision}).json()
+    assert attention(client) == (message["suggestion"]["revision"], False)
+    later(wake_and_run(retry), "UPDATE suggestion_dispatches SET next_attempt_at=? WHERE operation_key='retry'")
+    assert execute(agent, 1, "wake", {"revision": 0}, root)["send_permitted"]
 
 
 def test_implementation_cannot_complete_from_a_handoff_or_route_to_incidents(store):

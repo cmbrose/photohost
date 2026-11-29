@@ -1,4 +1,13 @@
 [
+  {"date": "2026-11-29", "text": "Memories slideshows now fit tall and portrait photos on screen without cropping them or covering the controls."},
+  {"date": "2026-11-29", "text": "When you edit a face in Photo details with face feedback enabled, the other automatic names and Unknowns shown on that photo count as confirmed. You can still change any of them, and your later choice takes precedence."},
+  {"date": "2026-11-29", "text": "Memories now opens with suggested memories for each theme, plus a card to create your own. In a gallery, select photos to remove them from that memory and fill their places without changing your library."},
+  {"date": "2026-11-29", "text": "Memories lets you revisit photos of a person over time, this day in past years, a whole year, or family members you choose. View each selection as a gallery or a slideshow."},
+  {"date": "2026-11-29", "text": "In Timeline and Search, choose a state or region to see photos from all its cities, or narrow the results to one city. Date filters now let you set just a start date or just an end date."},
+  {"date": "2026-11-29", "text": "On phones, Timeline keeps Dates, sort order and Filters on one row. The selected date range appears beside the photo count."},
+  {"date": "2026-11-28", "text": "After you confirm 50 routine face matches, Help improve can recommend waiting triage even if Keep going has already loaded more faces. Those unanswered faces stay available and do not count as reviews."},
+  {"date": "2026-11-28", "text": "During planned maintenance PhotoHost now shows a Down for maintenance page instead of an error, with the expected return time when one is set. Open pages show the same notice and reconnect on their own."},
+  {"date": "2026-11-28", "text": "Sort any photo grid by date taken, date added, last update, or recent person labels. Word searches start with the best matches; choose another sort to reorder the closest 300."},
   {"date": "2026-11-28", "text": "In Help improve, turn on Keep going to prepare more face checks or unnamed-face suggestions while you review. You can still stop after ten or choose Finish at any time."},
   {"date": "2026-11-28", "text": "People and Help improve now highlight additional face groups only when there’s a match ready to review. When there are none, the shortcut stays hidden."},
   {"date": "2026-11-28", "text": "In “Is this person?”, Done stays in place as face groups load, and the remaining Yes and No buttons no longer shift into a reviewed card’s spot."},

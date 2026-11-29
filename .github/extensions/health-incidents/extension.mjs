@@ -3,7 +3,8 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { deliver } from "./bridge.mjs";
+import { deliver, deliverIncidents } from "./bridge.mjs";
+import { residentAdmission } from "../../../deploy/bridge-admission.mjs";
 
 const exec = promisify(execFile);
 const cwd = process.cwd();
@@ -15,7 +16,7 @@ const session = await joinSession({
     parameters: { type: "object", properties: {}, additionalProperties: false },
     handler: async () => ({
       sdkSessionId: session.sessionId, workspacePath: cwd, optInFile: configPath,
-      enabledByDefault: false,
+      enabledByDefault: false, residentAdmission: residentAdmission(deliver, deliverIncidents, run, poll),
     }),
   }],
 });

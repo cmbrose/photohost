@@ -28,6 +28,7 @@ def recent_routine_confirmations(db, owner):
     """Return 50 only for a complete recent streak; do not score any faces to rank dashboard tasks."""
     answers = {}
     confirmed = set()
+    pending = set()
     for face, event, prior, arm, priority, response, fresh in db.execute("""
             SELECT face_id,event,prior_person_id,arm,priority,response,
                    julianday(created_at) BETWEEN julianday('now','-1 day') AND julianday('now')
@@ -35,10 +36,21 @@ def recent_routine_confirmations(db, owner):
             WHERE id > (SELECT coalesce(max(id),0)-256 FROM face_check_events) AND owner_id=?
               AND event IN ('assigned','response','skipped') ORDER BY id DESC""", (owner,)):
         if event != "assigned":
-            answers.setdefault(face, prior if fresh and response == "yes" else None)
+            if len(answers) < 50:
+                if face in answers or not fresh or response != "yes" or prior is None:
+                    return 0
+                answers[face] = prior
             continue
-        if (not fresh or priority or arm != "uniform" or prior is None
-                or answers.get(face) != prior or face in confirmed):
+        if not fresh or priority or arm != "uniform" or prior is None or face in pending or face in confirmed:
+            return 0
+        if face not in answers:
+            # Keep going can prepare ten more faces. A trailing routine batch
+            # neither counts as answers nor erases the streak already completed.
+            if confirmed or len(pending) >= 10:
+                return 0
+            pending.add(face)
+            continue
+        if answers[face] != prior:
             return 0
         confirmed.add(face)
         if len(confirmed) == 50:

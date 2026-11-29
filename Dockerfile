@@ -1,4 +1,10 @@
-FROM node:22-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS frontend
+# The offline verifier uses this same pinned Debian compiler image.
+FROM node:22@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb AS schema-preflight
+COPY deploy/schema-preflight.c deploy/build-schema-preflight.sh /build/
+RUN sh /build/build-schema-preflight.sh /usr/local/bin/photohost-schema-preflight \
+    && /usr/local/bin/photohost-schema-preflight --self-test
+
+FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS frontend
 WORKDIR /build
 COPY api/frontend/package*.json api/frontend/.npmrc ./
 RUN npm ci --ignore-scripts --no-audit
@@ -43,6 +49,7 @@ RUN chmod +x /usr/local/bin/photohost-entrypoint
 ENTRYPOINT ["photohost-entrypoint"]
 
 FROM runtime AS base
+COPY --from=schema-preflight /usr/local/bin/photohost-schema-preflight /usr/local/bin/photohost-schema-preflight
 COPY pyproject.toml ./
 COPY contracts/ contracts/
 COPY sync/ sync/

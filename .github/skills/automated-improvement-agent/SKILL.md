@@ -48,6 +48,13 @@ not "do the next thing, then stop", and the schedule does not pace fixes.
 1. Read AGENTS.md and the READMEs your domain points to. Work in your own fresh
    worktree and the dedicated `photohost` distro only; never in another
    session's checkout.
+   For an enrolled site, check `Invoke-PhotoHostWindow.ps1 status` **from
+   Windows before entering the distro**, including before taking the run
+   lock. On `HOLD` or unknown/unavailable status, start no new live work.
+   Account for running jobs, orphan containers and delayed receipts and append
+   your producer's exact window/release hold in the window record. Record
+   `unknown` if coverage is incomplete. A status check alone is not a fence;
+   never report a producer as held if it can still launch before release.
 2. Take a non-blocking lock under `/srv/photohost/run/<automation>/`. If busy,
    report and stop.
 3. Read the private ledger: checkpoints, hypotheses, baselines, pending
@@ -102,6 +109,9 @@ gates or invent measurements.
   from a consistent snapshot (never a raw copy of a live WAL SQLite file), with
   its own ports, database and outputs, no production secrets, external effects
   off or stubbed, and never attached to live writable volumes.
+- Clones, snapshots, outputs and any data you keep go on D: in
+  `sh deploy/work-dir.sh <automation>`, never on C: (AGENTS.md "Environment").
+  If it refuses, report the run as blocked on D:.
 - Check disk, CPU and GPU headroom first; protect live users and production
   model work.
 - Change nothing global (Windows or WSL settings, startup behavior, unrelated
@@ -121,7 +131,16 @@ gates or invent measurements.
    `mobile-experience-review` skill first for user-facing UI.
 3. Hand off per AGENTS.md "Who deploys": commit, gate tree hash, risk, rollback
    and post-deploy check, plus the before/after evidence the coordinator cannot
-   get from the branch. If no coordinator is known, ask the user who deploys.
+   get from the branch. Hold them in the candidate's release record
+   (`Invoke-PhotoHostRelease.ps1`, AGENTS.md "Release records and routing") and
+   send main the one-line `notify to=main` message only when it answers
+   `prepared` with `send_permitted:true`; a repeat is never sent again. A
+   revised SHA is a new record and never inherits an approval. Send findings to
+   the session that owns the code, not to main; a read-only reviewer does the
+   same. Main gets only deploy-ready work, unresolved ownership, risks and
+   decisions: no routine acknowledgements, and one integration owner hands off
+   cross-component work.
+   If no coordinator is known, ask the user who deploys.
    Never deploy from a worktree, copy into the live app, force sync, or replace
    live model weights.
 4. Record each pending handoff in the ledger. Say "deployed" only after the
@@ -134,7 +153,8 @@ Keep a private, versioned ledger and aggregate scorecard under
 `/srv/photohost/run/<automation>/`: run date, source and deployed commits,
 observation windows, hypotheses, baselines, results with uncertainty, decisions,
 pending handoffs, release conditions for deferred items, and the next evidence
-needed. Keep it minimal and non-sensitive. Update it atomically only after the
+needed. Keep it minimal and non-sensitive; bulky results belong in the D: work
+directory, referenced from the ledger. Update it atomically only after the
 run record is complete, preserve prior entries, and never overwrite a
 concurrent run.
 
@@ -175,8 +195,16 @@ An acceptance receipt is useful here because it prevents duplicate
 work; do not create acknowledgement loops.
 
 Implementers report accepted, working, needs-owner, blocked or ready-for-main.
-Send main the existing commit/gate-tree/risk/rollback/post-deploy handoff; send
-the router only the correlated status. Mobile review and job health report
+Send main the existing commit/gate-tree/risk/rollback/post-deploy handoff
+(held in the release record); send the router only the correlated status.
+`Invoke-PhotoHostRelease.ps1 notify -Data @{kind='ready'; to='router'}` prepares
+that status with the exact v1 keys, a derived `result_key`, the router's stage
+spelling, an owner-readable `text` (from the record's `reply`) and a `next_action`,
+and permits one send per key; every repeat answers `send_permitted:false`. Put
+the router's plain-language reply in the record's `reply` field and keep
+technical evidence in the record. Record the receipt with `notify-receipt`;
+never resend an uncertain delivery. Mobile
+review and job health report
 findings, no-findings, needs-owner or blocked and route confirmed fixes to main.
 An audit result does not complete a requested fix. Incident triage receives no
 suggestion assignments. Main supplies deployment confirmation; the router

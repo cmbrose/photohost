@@ -51,3 +51,29 @@ function Get-PhotoHostOriginalsPath {
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "$path does not exist; PhotoHost was not touched." }
     $path
 }
+
+# The feedback audit uses this check on every component below the pinned volume
+# and on an actual new directory/file, not just on a sibling with a similar ACL.
+function Assert-PhotoHostPrivateAuditPath([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Reparse point in audit path: $Path" }
+    $trusted = @([Security.Principal.WindowsIdentity]::GetCurrent().User.Value, 'S-1-5-18', 'S-1-5-32-544')
+    $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
+    $sd = [Security.AccessControl.RawSecurityDescriptor]::new($acl.Sddl)
+    $volumeRoot = $item.FullName -eq 'D:\'
+    if ($null -eq $sd.DiscretionaryAcl -or (-not $volumeRoot -and $sd.Owner.Value -notin $trusted)) {
+        throw "Unprotected owner or DACL: $Path"
+    }
+    foreach ($ace in $sd.DiscretionaryAcl) {
+        # Include inherited and inherit-only grants; reject unfamiliar or callback ACEs.
+        if ($ace.AceType -eq 'AccessDenied') { continue }
+        if ($ace.AceType -eq 'AccessAllowed') {
+            if ($ace.SecurityIdentifier.Value -in $trusted) { continue }
+            # D:\ need not itself be private, but others must not be granted
+            # delete-child, write-DACL, write-owner or generic-all on that parent.
+            if ($volumeRoot -and (($ace.AceFlags -band [Security.AccessControl.AceFlags]::InheritOnly) -or
+                -not ($ace.AccessMask -band (0x40 -bor 0x40000 -bor 0x80000 -bor 0x10000000)))) { continue }
+        }
+        throw "Audit path is not private to the owner, SYSTEM and local Administrators: $Path"
+    }
+}

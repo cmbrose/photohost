@@ -35,7 +35,7 @@ def manifest(library):
 
 
 def current_library(db):
-    return {t: [tuple(r) for r in db.execute(f"SELECT * FROM {t} ORDER BY 1")]
+    return {t: [dict(r) for r in db.execute(f"SELECT * FROM {t} ORDER BY 1")]
             for t in ("faces", "people", "cluster_person", "face_labels", "face_overrides",
                       "face_label_rejections", "face_check_events", "face_proposal_events",
                       "photos", "junk_decision_log", "duplicate_feedback")}
@@ -73,6 +73,9 @@ def test_every_offered_answer_retires_the_item_from_its_queue(client, library, m
                 assert db.execute("SELECT person_id FROM face_label_rejections WHERE face_id=31").fetchone()[0] == 10
                 assert [tuple(r) for r in db.execute("SELECT source,prior_person_id FROM face_blind_name_applications")] == [("answer", 10)]
                 updated = current_library(db)
+                photo_id, stamp = db.execute("SELECT f.photo_id,t.labeled_at FROM faces f JOIN face_label_times t "
+                                             "ON t.face_id=f.id WHERE f.id=31").fetchone()
+                next(p for p in original["photos"] if p["id"] == photo_id)["library_updated_at"] = stamp
                 assert all(updated[t] == original[t] for t in original if t not in ("face_labels", "face_overrides", "face_label_rejections"))
                 original = updated
             else:

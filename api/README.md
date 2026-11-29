@@ -13,6 +13,11 @@ Svelte application at `/photos/`; `/photos` redirects there. All JSON endpoints
 are under `/photos/api`, all media under `/photos/media`. Vite's development
 server proxies API/media requests to port 8000. No frontend assets, fonts,
 analytics, or photo data are requested from third-party services.
+
+Run `npm run check` to check Svelte components with TypeScript 7. The
+`@typescript/native` alias supplies the native compiler; `svelte-check` still
+needs the TypeScript 6 JavaScript API, so keep both dev dependencies.
+
 Browser Back/Forward restores pages, collection filters, Places drill-downs,
 and submitted searches. Reloading retains the current history entry's view;
 refreshing a view does not add a navigation entry. Breadcrumbs beside the page
@@ -33,6 +38,8 @@ replies, closing/withdrawal and explicit reopening. Access uses the current
 trusted LAN/Tailscale boundary through `current_user()`; there is no extra
 sign-in or pairing requirement. Do not paste secrets or private library data.
 Text is escaped, never rendered as HTML, and no attachment/URL is fetched.
+On phones, the new-suggestion form keeps Submit suggestion, Back to list and
+Discard draft in one equal-width row with touch-sized buttons.
 
 Submissions are saved before any agent is contacted. The API uses per-operation
 idempotency keys and revision checks; failed/stale saves preserve the UI draft.
@@ -49,16 +56,59 @@ Completed. See [router setup, protocol and recovery](suggestion-router.md).
 fixes are left out. `api/changelog.py` enforces these rules in tests and when
 serving, and a bad file returns 503. Main adds entries when it deploys.
 
+**Memories** (`#memories`) is an early scaffold for trying out ways to revisit
+photos; it is not a recommendation system. Each of four modes is a plain query
+over the owner's active, dated photos with ready previews, followed by an even,
+deterministic sample (the same question gives the same photos; nothing is
+learned, scored or shuffled, so near-duplicates can appear). Every mode shows as
+a gallery grouped by year or month and as a slideshow (button, tiles, arrow
+keys, Space, swipe, Esc; the **Slideshow** button autoplays unless the device
+asks for reduced motion). Modes: **Person over time** (one named person, grouped
+by year), **This day** (a date's anniversary in earlier years, within 0 to 7
+days either side, grouped by anniversary year; the current year is excluded),
+**Year recap** (one year, grouped by month; defaults to the latest earlier year
+with photos) and **Our family** (up to 8 named people, any of them or all
+together in one photo, grouped by year). Limits: only photos with a known date
+taken between 1900 and the current year, so undated and clock-error photos are
+skipped; only named, not hidden people; images only; at most 200 photos per
+request (60 by default), always reported as "Showing N of M".
+
+The landing page has a horizontal row per mode, with up to three ready-made
+memories and a blurred **Create your own** card at the end. Suggestions use the
+three named people with the most eligible photos, three anniversary windows,
+the three latest earlier years, and pairs of those people (not inferred family
+relationships). Sparse libraries show fewer cards with an explanation. Single
+preview thumbnails rotate every six seconds while the page is visible; **Pause
+previews** stops rotation, and reduced-motion devices start paused.
+
+In a gallery, **Select photos** then **Remove & replace** excludes the selected
+photos from that memory and fills their places with other matching photos.
+Unselected photos stay, removals do not reappear, and a shortage is reported
+explicitly. Nothing in the library is deleted or relabeled. Changes are kept
+when returning to the same selection from the landing page, but only until
+leaving the Memories page; **Reset selection** restores the original sample.
+Each selection can exclude up to 2,000 photos before it must be reset.
+
+Endpoints are `GET /photos/api/memories/options`, `GET /photos/api/memories`,
+`GET /photos/api/memories/suggestions` and the read-only
+`POST /photos/api/memories/replace` (same selection query, a JSON body of
+`keep_ids` and cumulative `exclude_ids`). Every kept ID must still match the
+owner, visibility, date and people filters; otherwise the request is refused
+and the page offers reset. Exclusions are never saved server-side. All requests
+send the viewer's local calendar date. See OpenAPI for parameters. Memories
+appears as `other` in page timing.
+
 Page-data GETs retry proxy 502/503 failures at roughly 1, 3 and 7 seconds
 after the first failure. API errors (including query timeouts), HTTP 504,
 network exceptions and writes are not replayed. Background status and
 suggestion polls retain their own refresh schedules.
 
 The timeline loads bounded pages and virtualizes month headings and image rows,
-so only the viewport and an overscan buffer create DOM elements. Open **All dates**
-to choose a start and end date; both days are included. Use **All dates** in the
-picker to clear the filter. The photos API accepts `start_date` and `end_date`
-as `YYYY-MM-DD` dates. Every grid supports multi-select and album
+so only the viewport and an overscan buffer create DOM elements. In the date
+picker, choose a start date, an end date, or both. Each specified day is
+included; a blank start or end leaves that side unrestricted. Apply with both
+blank or use **All dates** to clear the filter. The photos API accepts
+`start_date` and `end_date` independently as `YYYY-MM-DD` dates. Every grid supports multi-select and album
 membership; albums support earlier/later reordering, rename, and deletion.
 Deleting an album does not delete its photos. Earlier/later movement operates
 on the server's full album order, including photos outside loaded grid pages.
@@ -89,17 +139,34 @@ candidate vectors are retained by this cache. So the first batch after a
 restart does not rescore the whole review pool, the API fills this cache at
 startup for the owner of the latest
 face-check event, from a read-only snapshot and only when both face-check
-settings are on. A blue/green slot candidate (`PHOTOHOST_SLOT`) does this
+settings are on. This also applies when the app uses the standard
+`PHOTOHOST_ROOT/db/photos.sqlite` database rather than an explicit path.
+A blue/green slot candidate (`PHOTOHOST_SLOT`) does this
 before it reports ready, while the old slot keeps serving; otherwise it starts
 in a low-priority background thread before serving begins and readiness does
 not wait. The background load holds the margin lock from before serving
 starts, so a queue request that arrives during it waits for the remaining load
 rather than scoring the pool cold or twice. Removing or changing a verified example still rebuilds the
 scores on the next batch. Set `PHOTOHOST_FACE_CHECK_PREWARM=0` to skip it.
-Queue requests use an 8 MiB SQLite page cache so adjacent sqlite-vec lookups
+Queue requests and the startup prewarm use a 64 MiB SQLite page cache so adjacent sqlite-vec lookups
 can reuse embedding-chunk pages; other request connections retain SQLite's
 default 2 MiB cache. This is separate from the 8 MiB raw-vector buffer and
 scalar score cache, and is released when the request connection closes.
+After each successful ordinary queue save commits, the API emits one INFO
+`Face check queue` record: `mode=optimistic|locked`, `attempts=1|2|3`,
+`selection_s`, `transaction_s`, and `total_s`. Selection time sums all plans,
+including discarded ones. Transaction time sums writer acquisition, work and
+commit; on locked fallback it also includes the final selection, so it overlaps
+selection time and is not a pure lock-held timer. Total time covers the ordinary
+handler path, not database admission, response transfer or browser readiness.
+No review IDs, names, scores or payloads are logged. Held lookaheads and failed
+requests do not emit a success record; use proxy statuses/timings for those.
+The existing private container-log retention applies. These diagnostics measure
+fallback frequency among successful ordinary requests, not among all queues.
+That denominator includes empty and disabled ordinary responses.
+The `python -m api` entry point enables the `api.app` INFO logger through
+Uvicorn's existing stderr handler; unrelated library loggers keep their defaults.
+Client-disconnect INFO records use route templates, never concrete path identifiers.
 Use the search bar for person lookups: type `@` to suggest names and select one
 with the mouse or arrow keys and Enter. Names are inserted as `@"Taylor Smith"`
 so spaces, quotes, and punctuation are preserved. Multiple mentions require
@@ -110,6 +177,15 @@ require the text model or photo embeddings and support pagination using
 Semantic pages use sqlite-vec KNN with the filters applied inside it, and they are
 exact: ties at a page boundary widen the search. If `offset + limit` would need
 more than 4096 neighbours, the request falls back to a full vector scan.
+Both photo endpoints return the applied `sort` and available `sorts`:
+`date`/`date_asc` (timeline date), `added`/`added_asc` (PhotoHost ingest),
+`updated` (last library change) and `recently_labeled` (latest current
+assignment or manual tag among selected people, otherwise all visible people;
+undated last). `album` requires an album; `relevance` requires search words.
+The default is relevance, then album position, otherwise date descending.
+Explicit non-relevance text sorts order the 300 nearest eligible results
+before pagination; `total` counts that set and `match_pool_limited` indicates
+whether there are more results in relevance order.
 Matches include both face identities and manual person tags.
 Full unquoted names also work;
 quote names when a shorter name overlaps a longer one. Unknown, hidden, and
@@ -190,7 +266,12 @@ Places are organized by state or region, then city; locations with the same
 state name in different countries remain separate. Missing location components
 are shown as unknown. The photos API's `exact_place=true` matches all three
 components, treating omitted or empty components as missing; without it,
-omitted location filters continue to match any value.
+omitted location filters continue to match any value unless `exact_region=true`
+selects a state group. That flag treats omitted country and region as missing
+but leaves an omitted city unrestricted. When both country and region are
+missing, the group contains city-only photos, not photos without a location.
+The filter dialog requests `/places?include_junk=true` so places unique to junk
+photos remain selectable; `/places` still lists only active photos by default.
 
 Triage is grouped by reason and near-duplicate group, with suggested keepers,
 bulk decisions, and group decisions. Duplicate groups with no detected faces come
@@ -501,7 +582,12 @@ a client disconnects during a read, its query is interrupted and the slot is
 freed (logged as 499). Read requests (GET/HEAD/OPTIONS) also stop their SQLite
 work after 30 s (`QUERY_BUDGET_SECONDS`, below the proxy's 60 s timeout) with
 HTTP 503 and a warning log line; search's text encoding is not counted. Writes
-are not interrupted. `api/tests/test_isolation.py` runs a real server with a
+are not interrupted. sqlite-vec may wrap an interrupt during a chunk read as
+`SQLITE_ERROR` (`chunks iter error` or a vector-blob open error). Only these
+known wrappers, with a recorded client disconnect or an actually triggered
+read-budget handler, receive the cancellation response; other errors still
+propagate. The original wrapper is logged at INFO.
+`api/tests/test_isolation.py` runs a real server with a
 runaway query, full slots and disconnects, and checks that health and cheap
 requests stay under 1 s. Photo filters on the `UNION` views (`v_photo_person`,
 `v_photo_labels`) must stay uncorrelated `p.id IN (SELECT ...)` subqueries:
@@ -521,6 +607,17 @@ Face check shows the "No, it's..." person dropdown immediately, alongside the
 other answers. Choosing a person enables Save; saving advances to the next face
 and clears the selection.
 
+With face feedback enabled, editing a detected face in **Photo details**
+confirms the other visible automatic names and Unknowns on that photo. The
+picker can still change any face immediately. A visible multi-face detail
+response includes a `photo_face_token` binding the displayed list, identities,
+crops and automatic/manual state. Only a picker save (with its prior identity)
+or an explicit selection split from that photo supplies it. Both the edit and
+its companion confirmations commit together. If the photo changed, a valid
+single-face edit still saves but no siblings are confirmed; a stale selection
+split is refused. Empty/legacy contexts, failed edits, opening a photo, and
+adding/removing an undetected-person tag do not confirm any other face.
+
 Face checks and unnamed-face proposals stop after ten unless the reviewer
 selects **Keep going**. For one batch ahead, the queue accepts `in_hand` (up
 to ten face IDs already assigned or offered to this owner). Those faces are
@@ -529,6 +626,14 @@ Selection runs without a SQLite writer lock until it records assignments or
 offers. If a concurrent write invalidates the snapshot, HTTP 412 confirms no
 new batch was saved. The page can prepare again on a later face, or load a
 fresh batch when needed. It never retries an uncertain write automatically.
+Ordinary Face check requests also select in a read-only snapshot. Before saving,
+they acquire the writer lock and compare `PRAGMA data_version` on the same
+connection; any intervening commit discards the entire plan. Two optimistic
+read-only attempts are allowed. If both are invalidated, the final attempt
+selects and saves under the writer lock, as before, so ingest does not make
+review unavailable. This fallback holds the lock through selection; successful
+optimistic attempts hold it only for assignment. The lookahead's HTTP 412
+behavior and sampling evidence are unchanged.
 
 ## Private face-review priority
 

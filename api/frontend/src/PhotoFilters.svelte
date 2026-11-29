@@ -1,4 +1,5 @@
 <script>
+  import { groupPlaces, regionKey, regionName, cityName } from './places.js';
   export let filter;
   export let albums;
   export let request;
@@ -6,17 +7,24 @@
 
   let picker;
   let draft = {};
-  let place = '';
+  let state = '';
+  let city = '';
   let places = [];
   let categories = [];
   let loading = false;
   let error = '';
 
-  const placeKey = ({ country, region, city }) => JSON.stringify([country || null, region || null, city || null]);
-  function placeName(key) {
-    const [country, region, city] = JSON.parse(key);
-    return [city || 'Unknown city', region || 'Unknown region', country || 'Unknown country'].join(', ');
+  $: regions = groupPlaces(places, null).map(regionKey);
+  $: selected = state ? JSON.parse(state) : null;
+  $: concrete = selected && 'country' in selected && 'region' in selected;
+  $: cities = selected ? groupPlaces(places, selected).filter(item => concrete || item.city).map(item => JSON.stringify(item.city)) : [];
+
+  function stateName(key) {
+    const { country, region } = JSON.parse(key);
+    return [region === undefined ? 'All states or regions' : regionName(region),
+      country === undefined ? 'All countries' : country || 'Unknown country'].join(', ');
   }
+  const enabled = value => /^(true|1|yes|on|t|y)$/i.test(String(value));
 
   async function open() {
     draft = {
@@ -25,13 +33,18 @@
       visibility: filter.visibility || 'active',
       original_state: filter.original_state || '',
     };
-    place = [true, 'true', '1'].includes(filter.exact_place) ? placeKey(filter) : '';
+    const exactCity = enabled(filter.exact_place);
+    const exactState = exactCity || enabled(filter.exact_region);
+    const omitted = exactState ? null : undefined;
+    state = exactState || filter.country || filter.region || filter.city
+      ? regionKey({ country: filter.country || omitted, region: filter.region || omitted }) : '';
+    city = exactCity || filter.city ? JSON.stringify(filter.city || null) : '';
     error = '';
     loading = true;
     picker.showModal();
     try {
-      const [locations, labels] = await Promise.all([request('/places'), request('/categories')]);
-      places = [...new Set(locations.items.map(placeKey))].sort((a, b) => placeName(a).localeCompare(placeName(b)));
+      const [locations, labels] = await Promise.all([request('/places?include_junk=true'), request('/categories')]);
+      places = locations.items;
       categories = labels.items;
     } catch (e) { error = e.message; }
     finally { loading = false; }
@@ -39,9 +52,14 @@
 
   function apply() {
     const next = Object.fromEntries(Object.entries(draft).filter(([key, value]) => value && !(key === 'visibility' && value === 'active')));
-    if (place) {
-      const [country, region, city] = JSON.parse(place);
-      Object.assign(next, { country, region, city, exact_place: true });
+    if (selected) {
+      Object.assign(next, selected);
+      if (city) {
+        next.city = JSON.parse(city);
+        if (concrete) next.exact_place = true;
+      } else if (selected.country === null || selected.region === null) {
+        next.exact_region = true;
+      }
     }
     picker.close();
     onapply(next);
@@ -55,12 +73,20 @@
     <p>These filters combine with the date range and any search terms or @mentions.</p>
     {#if error}<p class="danger" role="alert">{error}</p>{/if}
     <div class="filter-fields">
-      <label>Place
-        <select bind:value={place} disabled={loading || !!error}>
+      <label>State or region
+        <select bind:value={state} on:change={() => city = ''} disabled={loading || !!error}>
           <option value="">All places</option>
-          {#each place && !places.includes(place) ? [place, ...places] : places as key}<option value={key}>{placeName(key)}</option>{/each}
+          {#each state && !regions.includes(state) ? [state, ...regions] : regions as key}<option value={key}>{stateName(key)}</option>{/each}
         </select>
       </label>
+      {#if selected}
+        <label>City
+          <select bind:value={city} disabled={loading || !!error}>
+            <option value="">All cities</option>
+            {#each city && !cities.includes(city) ? [city, ...cities] : cities as key}<option value={key}>{cityName(JSON.parse(key))}</option>{/each}
+          </select>
+        </label>
+      {/if}
       <label>Category
         <select bind:value={draft.label_id} disabled={loading || !!error}>
           <option value="">All categories</option>

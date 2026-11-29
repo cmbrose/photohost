@@ -1,15 +1,58 @@
 import json
 import os
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
+from uuid import uuid4
 
-from worker.audit_feedback import initialize, inventory, readonly, run, snapshot, summarize_logs
+from worker.audit_feedback import initialize, inventory, match_run, readonly, run, snapshot, summarize_logs
 
 
 class FeedbackAuditTests(unittest.TestCase):
+    def approved_fixture_runs(self, root):
+        root.mkdir()
+        def reserve():
+            run_id = "20261128T000000-" + uuid4().hex[:8]
+            folder = root / run_id
+            folder.mkdir(mode=0o700)
+            return run_id, folder
+        mocked = patch("worker.audit_feedback.approved_run", side_effect=reserve)
+        mocked.start()
+        self.addCleanup(mocked.stop)
+
+    @unittest.skipUnless(os.name == "posix", "Linux mount identities and symlinks")
+    def test_native_approval_is_bound_to_one_fresh_windows_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_id, nonce = "20261128T000000-01234567", "a" * 32
+            folder = root / run_id
+            folder.mkdir()
+            marker = folder / ".audit-bind"
+            marker.write_text(nonce)
+            info = folder.stat()
+            receipt = f"{run_id} {info.st_dev}:{info.st_ino} {nonce}\n"
+            mount = f"1 0 0:101 /PhotoHost/work/recognition-improvement/{run_id} {folder} rw - 9p D:\\134 rw"
+            self.assertEqual(match_run(folder, receipt, [mount.split()]), (run_id, folder))
+            for wrong in [mount.replace("D:\\134", "C:\\134"), mount.replace("9p", "ext4"), mount.replace(run_id, "old", 1)]:
+                with self.assertRaisesRegex(RuntimeError, "D: bind mount"):
+                    match_run(folder, receipt, [wrong.split()])
+            with self.assertRaisesRegex(RuntimeError, "directory changed"):
+                match_run(folder, receipt.replace(f":{info.st_ino} ", ":0 "), [mount.split()])
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                match_run(folder, receipt.replace(nonce, "b" * 32), [mount.split()])
+            (folder / "intent.json").touch()
+            with self.assertRaisesRegex(RuntimeError, "not fresh"):
+                match_run(folder, receipt, [mount.split()])
+            (folder / "intent.json").unlink()
+            marker.rename(root / "outside")
+            marker.symlink_to(root / "outside")
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                match_run(folder, receipt, [mount.split()])
+
     def test_log_summary_never_retains_private_request_content_or_calls_it_truth(self):
         private = "private-person-secret"
         report = summarize_logs([
@@ -122,6 +165,40 @@ class FeedbackAuditTests(unittest.TestCase):
                 with self.assertRaises(sqlite3.OperationalError):
                     db.execute("DELETE FROM photos")
 
+    def test_snapshot_keeps_its_start_state_without_restarting_while_the_source_commits(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source.sqlite"
+            with closing(sqlite3.connect(source)) as db:
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("CREATE TABLE photos(id INTEGER PRIMARY KEY, body BLOB)")
+                db.executemany("INSERT INTO photos(body) VALUES (randomblob(3000))", [()] * 1000)
+                db.commit()
+            copied, opened = [], readonly
+            with closing(sqlite3.connect(source)) as writer:
+                class CommitBetweenSteps:
+                    def __init__(self, connection):
+                        self.connection = connection
+
+                    def __getattr__(self, name):
+                        return getattr(self.connection, name)
+
+                    def backup(self, target, *, progress, **options):
+                        def step(status, remaining, total):
+                            copied.append(total - remaining)
+                            if len(copied) == 1:
+                                writer.execute("INSERT INTO photos(body) VALUES (x'00')")
+                                writer.commit()
+                            progress(status, remaining, total)
+                        return self.connection.backup(target, progress=step, **options)
+
+                with patch("worker.audit_feedback.readonly", lambda path: CommitBetweenSteps(opened(path))):
+                    snapshot(source, root / "snapshot.sqlite")
+            self.assertGreater(len(copied), 2)
+            self.assertEqual(copied, sorted(set(copied)))
+            with closing(readonly(root / "snapshot.sqlite")) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM photos").fetchone()[0], 1000)
+
     def test_daily_review_progress_uses_human_evidence_not_predictions_or_repeat_clicks(self):
         from contracts import connect, utcnow
         from contracts.migrate import migrate
@@ -164,6 +241,16 @@ class FeedbackAuditTests(unittest.TestCase):
                     run(root / "nonexistent.sqlite", root, "code", "deployed")
             self.assertEqual([p.name for p in root.iterdir()], ["run.lock"])
 
+    @unittest.skipUnless(os.path.isfile("/proc/self/mountinfo"), "Linux host receipt check")
+    def test_missing_host_approval_never_opens_the_source_or_creates_a_second_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp)
+            with patch("worker.audit_feedback.snapshot") as copy:
+                with self.assertRaisesRegex(RuntimeError, "host approval is missing"):
+                    run(private / "source.sqlite", private, "code", "deployed")
+                copy.assert_not_called()
+            self.assertEqual([p.name for p in private.iterdir()], ["run.lock"])
+
     @unittest.skipUnless(os.name == "posix", "Audit execution requires dedicated Linux distro")
     def test_daily_progress_detects_stalls_requires_action_and_checks_follow_through(self):
         from contracts import connect, utcnow
@@ -179,6 +266,7 @@ class FeedbackAuditTests(unittest.TestCase):
                     VALUES (1,1,?,'jpg',1,?)""", ("1" * 64, utcnow()))
                 db.execute("INSERT INTO faces VALUES (1,1,.1,.1,.2,.2,.99,NULL,'test')")
             private = root / "private"
+            self.approved_fixture_runs(root / "work")
             context = {"adapter_independent_since": "2026-01-01T00:00:00+00:00"}
             first = run(source, private, "v1", "v1", context)["daily_progress"]
             self.assertEqual(first["verdict"], "baseline")
@@ -324,6 +412,7 @@ class FeedbackAuditTests(unittest.TestCase):
                 db.execute("CREATE TABLE junk_decision_log(id INTEGER PRIMARY KEY,decision TEXT,decided_at TEXT)")
                 db.execute("INSERT INTO junk_decision_log VALUES (1,'keep','2026-01-01T00:00:00Z')")
             private = root / "private"
+            self.approved_fixture_runs(root / "work")
             report = run(source, private, "code", "deployed", {"pending_branch": "example"})
             self.assertFalse(report["scorecard"]["promotion_allowed"])
             self.assertIsNone(report["scorecard"]["population_accuracy"])
@@ -336,7 +425,10 @@ class FeedbackAuditTests(unittest.TestCase):
             repeated = run(source, private, "code", "deployed")
             self.assertNotEqual(report["run_id"], repeated["run_id"])
             self.assertEqual(repeated["sources"]["junk_decision_log"]["new_observed_states"], 0)
-            self.assertTrue((private / report["run_id"] / "snapshot.sqlite").exists())
+            self.assertEqual({p.name for p in private.iterdir()}, {"ledger.sqlite", "run.lock", "scorecard.json"})
+            folder = root / "work" / report["run_id"]
+            self.assertEqual(json.loads((folder / "report.json").read_text()), report)
+            self.assertTrue((folder / "intent.json").is_file() and (folder / "snapshot.sqlite").is_file())
             with sqlite3.connect(private / "ledger.sqlite") as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM runs").fetchone()[0], 2)
                 self.assertEqual(json.loads(db.execute("SELECT report FROM runs WHERE id=?",

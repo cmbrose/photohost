@@ -39,6 +39,10 @@ LABEL_TIME_TRIGGERS = {
     "label_time_override_insert", "label_time_override_update", "label_time_override_delete",
     "label_time_confirmation_insert", "label_time_confirmation_update", "label_time_person_named",
 }
+ACTIVITY_TRIGGERS = {
+    "activity_ingest", "activity_photo", "activity_decision", "activity_category", "activity_face_insert", "activity_face_update",
+    "activity_tag_insert", "activity_tag_delete", "activity_album_insert", "activity_album_delete",
+}
 
 
 def utcnow() -> str:
@@ -84,6 +88,12 @@ def connect(role: str, path: str | Path | None = None, *, check_version: bool = 
                 if role == "suggestion_agent" and action == sqlite3.SQLITE_DELETE:
                     return sqlite3.SQLITE_DENY
                 if table == "face_label_times" and origin in LABEL_TIME_TRIGGERS:
+                    return sqlite3.SQLITE_OK
+                if table == "photo_face_confirmations" and role == "api":
+                    if action == sqlite3.SQLITE_INSERT or (action == sqlite3.SQLITE_UPDATE and column == "superseded_at"
+                            and origin in {"photo_face_label_updated", "photo_face_label_removed"}):
+                        return sqlite3.SQLITE_OK
+                if (table, column, action) == ("photos", "library_updated_at", sqlite3.SQLITE_UPDATE) and origin in ACTIVITY_TRIGGERS:
                     return sqlite3.SQLITE_OK
                 if table == "service_status" and role != "suggestion_agent":
                     return sqlite3.SQLITE_OK

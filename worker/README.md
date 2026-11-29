@@ -232,8 +232,10 @@ The app's **Help improve** page ranks outstanding work: junk conflicts first to
 protect photos, then automatic face-name checks, junk triage and ready duplicate
 comparisons. When the latest 50 Face check assignments were routine confirmations within
 24 hours and triage is waiting, triage moves ahead of ordinary face checks. This read-only
-hint uses a bounded recent event window; unsupported, corrected, skipped, pending, targeted
-or stale evidence keeps the default order. No review queue, sampling rule or answer changes.
+hint uses a bounded recent event window. Up to ten trailing unanswered routine
+assignments do not count as answers or erase an already completed streak.
+An interrupted streak, a correction, skip, targeted or stale assignment keeps
+the default order. No review queue, sampling rule or answer changes.
 Empty tasks disappear, and paused Face check is not recommended.
 There is no category-labeling quota: correct categories in photo details when
 you notice a mistake. Both face-review modes stop after at most ten faces by
@@ -360,6 +362,18 @@ with `preview_confirmed=1` on its batch receipt. Other members, automatic bulk s
 old clients and pre-migration rows have no direct preview attestation. This is not a
 blind answer. A suggestion later undone is not current supervision.
 
+Schema 33 records unchanged faces confirmed by editing another face on the
+same photo. Each photo edit has one key even when several automatic names or
+Unknowns were left unchanged. These are not individual picker clicks, study
+answers, or explicit rejections. An explicit edit to a companion supersedes
+its photo-context record in the same transaction, even within the same second.
+The experimental adapter can use current photo-context labels as training-only:
+one photo contributes at most 0.25 raw weight across its selected companions.
+Named examples supplement directly supported training identities; contextual
+Unknowns supplement directly reviewed background examples, not a shared
+identity. Neither supplies validation/test truth or an independent gallery
+example. No model is activated by a photo edit.
+
 Schema 14 adds `photos.thumbs_ready_at`, set by the first successful `thumbs`
 run and never cleared. The API hides photos without it everywhere, so photos
 still being processed never appear. The `faces` stage also waits for `thumbs`.
@@ -461,16 +475,32 @@ discarding evidence or feedback. The API's review page is linked from Triage.
 
 ## Offline duplicate feedback evaluation
 
-For repeatable provenance triage, run `python -m worker.audit_feedback --source
-<read-only-production-db> --private-root /srv/photohost/run/recognition-improvement
---code-version <commit> --deployed-version <commit> --context <private-context.json>`
-inside an offline, resource-limited container in the dedicated distro. Mount the
-production database directory read-only and the private output directory writable;
-do not mount originals or model weights. The tool takes a nonblocking exclusive
-`run.lock`, backs up SQLite consistently through a read-only connection, and keeps
-versioned intents, snapshots, aggregate reports and a transactional private ledger.
-Never commit these outputs. The context records prior holdout use, pending work
-and predeclared evaluation gates; inspect it and prior runs before new experiments.
+For repeatable provenance triage run `.\deploy\Invoke-PhotoHostFeedbackAudit.ps1`
+from Windows under the PhotoHost owner's account. `-CheckOnly` exercises the
+same native ACL and offline container mount checks without mounting the live DB
+or taking a snapshot. A bare snapshot CLI invocation has no host-issued receipt
+and cannot fall back to the old output path. No storage migration is performed.
+
+The existing 0700 `/srv/photohost/run/recognition-improvement` remains the
+authority for `run.lock`, `ledger.sqlite`, `context-current.json` and the small
+latest scorecard; outcome recording still uses this state mounted at `/private`.
+The audit itself takes the lock nonblocking (do not hold it in a second shell).
+Each new intent, consistent SQLite snapshot and run report goes under
+`D:\PhotoHost\work\recognition-improvement\<run_id>`. Earlier runs stay in place.
+The snapshot reads the live DB in one read transaction, so commits during the
+copy cannot restart it; on D: it takes about a minute per 500 MB, within a
+ten-minute budget. Writers are not blocked, but the WAL is not checkpointed past
+that read until the copy ends.
+The host verifies the pinned volume, rejects reparse points, and checks the
+owner and native DACL (including inherited grants) on the private path, new
+directory and a new file inside it. Only the owner, SYSTEM and local Administrators
+may be granted access. The writer checks a separate protected, read-only host
+receipt, the actual D: mount and directory identity, and the fresh Windows
+probe. DrvFS's displayed 0777 mode is not used as evidence of privacy. The
+container has no network or writable root, reads the production DB directory
+read-only, and never mounts originals or model weights. Never commit audit
+outputs. Inspect the prior holdout use, pending work and evaluation gates in
+the context and ledger before starting another experiment.
 
 Append-only feedback uses ID checkpoints plus a ten-minute timestamp overlap and
 content-hash deduplication. Mutable face state is rescanned and deduplicated, but

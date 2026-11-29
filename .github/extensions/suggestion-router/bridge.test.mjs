@@ -5,6 +5,7 @@ import { checkPins, deliver, PROMPT } from "./bridge.mjs";
 function fixture() {
   const calls = [];
   const options = {
+    admit: (_name, action) => action({ check() {}, async mark() {} }),
     config: { enabled: true, wakeEnabled: true, sessionId: "resident", workspacePath: "checkout", branch: "router" },
     cwd: "checkout", branch: "router",
     session: { sessionId: "resident", send: async value => calls.push(["send", value]) },

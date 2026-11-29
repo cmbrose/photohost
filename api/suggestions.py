@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from contracts import transaction, utcnow
 
-PAGES = {"library", "people", "places", "categories", "albums", "triage", "contribute", "changelog",
+PAGES = {"library", "people", "places", "categories", "albums", "memories", "triage", "contribute", "changelog",
          "sources", "status", "settings", "face-backlog", "face-check", "face-proposals", "blind-faces", "duplicate-preview",
          "additional-groups"}
 TERMINAL = {"closed", "withdrawn", "completed", "not_planned", "duplicate"}
@@ -114,6 +114,33 @@ def read_transaction(db):
     finally:
         if not outer:
             db.execute("ROLLBACK")
+
+
+def wake_signal(db, owner):
+    """Return (unprocessed revision, revision new since the last wake claim, newly due).
+
+    A wake can only be claimed between runs, so the run it starts reads everything
+    pending at the claim. Only owner input, checks and retries that arrive later wake
+    the router again; a pending question waits on the owner, whose answer is input.
+    """
+    with read_transaction(db):
+        last = db.execute("SELECT input_revision,created_at FROM suggestion_dispatches WHERE kind='wake' "
+                          "ORDER BY id DESC LIMIT 1").fetchone()
+        seen, since = (last["input_revision"], last["created_at"]) if last else (0, "")
+        level = db.execute(
+            "SELECT COALESCE(max(s.owner_revision),0) FROM suggestions s "
+            "LEFT JOIN suggestion_work w ON w.suggestion_id=s.id AND w.generation=s.generation "
+            "WHERE s.owner_id=? AND (w.suggestion_id IS NULL OR s.owner_revision>w.input_revision)",
+            (owner,)).fetchone()[0]
+        now = utcnow()
+        due = db.execute(
+            "SELECT EXISTS(SELECT 1 FROM suggestion_work w JOIN suggestions s ON s.id=w.suggestion_id "
+            "WHERE s.owner_id=? AND s.disposition='open' AND w.generation=s.generation "
+            "AND (w.stage<>'needs_you' OR s.owner_revision>w.input_revision) "
+            "AND w.next_check_at>? AND w.next_check_at<=?) OR EXISTS(SELECT 1 FROM suggestion_dispatches d "
+            "JOIN suggestions s ON s.id=d.suggestion_id WHERE s.owner_id=? AND d.state='failed' "
+            "AND d.next_attempt_at>? AND d.next_attempt_at<=?)", (owner, since, now, owner, since, now)).fetchone()[0]
+    return level, level if level > seen else 0, bool(due)
 
 
 def detail(db, owner, identifier, before=None, limit=50):
@@ -248,19 +275,8 @@ def register(app, database, current_user):
 
     @app.get(base + "/attention")
     def attention(db: DB, owner: Owner):
-        row = db.execute(
-            "SELECT COALESCE(max(s.owner_revision),0) AS revision FROM suggestions s "
-            "LEFT JOIN suggestion_work w ON w.suggestion_id=s.id AND w.generation=s.generation "
-            "WHERE s.owner_id=? AND (w.suggestion_id IS NULL OR s.owner_revision>w.input_revision)",
-            (owner,)).fetchone()
-        due = db.execute(
-            "SELECT EXISTS(SELECT 1 FROM suggestion_work w JOIN suggestions s ON s.id=w.suggestion_id "
-            "WHERE s.owner_id=? AND s.disposition='open' AND w.generation=s.generation "
-            "AND w.next_check_at IS NOT NULL AND w.next_check_at<=?)", (owner, utcnow())).fetchone()[0]
-        retry_due = db.execute(
-            "SELECT EXISTS(SELECT 1 FROM suggestion_dispatches d JOIN suggestions s ON s.id=d.suggestion_id "
-            "WHERE s.owner_id=? AND d.state='failed' AND d.next_attempt_at<=?)", (owner, utcnow())).fetchone()[0]
-        return {"revision": row["revision"], "due": bool(due or retry_due), "router": router_status(db)}
+        _, revision, due = wake_signal(db, owner)
+        return {"revision": revision, "due": due, "router": router_status(db)}
 
     @app.get(base + "/{identifier}")
     def read(identifier: int, db: DB, owner: Owner, before: int | None = Query(None, gt=0),

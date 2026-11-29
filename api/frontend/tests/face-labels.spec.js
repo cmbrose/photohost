@@ -135,3 +135,33 @@ test('a failed face correction stays open and can be retried without losing the 
   await expect(picker).toHaveCount(0);
   await expect(face).toHaveAttribute('aria-label', 'Change person: Unknown');
 });
+
+for (const stale of [false, true]) {
+  test(`editing a second face after ${stale ? 'stale' : 'matching'} photo context on a phone`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 740 });
+    const detail = await (await page.request.get('/photos/api/photos/1')).json();
+    const token = 'a'.repeat(64), saves = [];
+    detail.photo_face_token = token;
+    detail.faces = [{ id: 1, person_id: 1, name: 'Alex' }, { id: 2, person_id: null, name: null }];
+    await page.route('**/photos/api/photos?*', r => r.fulfill({ json: { items: [detail], total: 1 } }));
+    await page.route('**/photos/api/photos/1', r => r.fulfill({ json: detail }));
+    await page.route('**/photos/api/faces/*/people', r => r.fulfill({ json: { items: [{ person_id: 2, name: 'Taylor' }] } }));
+    await page.route('**/photos/api/faces/*/label', r => {
+      const body = r.request().postDataJSON(); saves.push(body);
+      return r.fulfill({ json: { name: body.person_id ? 'Taylor' : null, person_id: body.person_id,
+        ...(saves.length === 1 ? stale ? { photo_context_changed: true } : { other_faces_confirmed: 1 } : {}) } });
+    });
+    await page.goto('/photos/');
+    await page.getByRole('button', { name: 'Open photo from' }).first().click();
+    const viewer = page.getByRole('dialog', { name: 'Photograph viewer', exact: true });
+    await expect(viewer.getByText(/confirms the other automatic names and Unknowns/)).toBeVisible();
+    await viewer.getByRole('button', { name: 'Change person: Alex', exact: true }).click();
+    await page.getByRole('button', { name: 'Taylor', exact: true }).click();
+    await expect(viewer.getByRole('status').filter({ hasText: stale ? 'Only this face was saved' : '1 other face confirmed' })).toBeVisible();
+    await viewer.getByRole('button', { name: 'Change person: Unknown', exact: true }).click();
+    await page.getByRole('button', { name: 'Taylor', exact: true }).click();
+    await expect(viewer.getByRole('button', { name: 'Change person: Taylor', exact: true })).toHaveCount(2);
+    expect(saves).toEqual([{ person_id: 2, picker_prior_person_id: 1, photo_face_token: token },
+      { person_id: 2, picker_prior_person_id: null }]);
+  });
+}

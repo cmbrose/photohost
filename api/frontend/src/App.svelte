@@ -1,6 +1,7 @@
 <script>
   import { onMount, tick } from 'svelte';
   import DateRange from './DateRange.svelte';
+  import { dateRangeLabel } from './dateRange.js';
   import Gallery from './Gallery.svelte';
   import Icon from './Icon.svelte';
   import IsThis from './IsThis.svelte';
@@ -8,12 +9,14 @@
   import { nextAdditionalGroups } from './additionalGroups.js';
   import PhotoCategories from './PhotoCategories.svelte';
   import PhotoFilters from './PhotoFilters.svelte';
+  import { groupPlaces, regionName, cityName } from './places.js';
   import FaceLabels from './FaceLabels.svelte';
   import DuplicatePreview from './DuplicatePreview.svelte';
   import FaceCheck from './FaceCheck.svelte';
   import BlindFaces from './BlindFaces.svelte';
   import Contributions from './Contributions.svelte';
   import Changelog from './Changelog.svelte';
+  import Memories from './Memories.svelte';
   import Suggestions from './Suggestions.svelte';
   import TriageRotation from './TriageRotation.svelte';
   import RecentPages from './RecentPages.svelte';
@@ -21,16 +24,18 @@
   import { loadedFacePreview } from './facePreview.js';
   import { mediaImage } from './mediaImage.js';
   import { fetchPageData } from './cutover.js';
+  import Unavailable from './Unavailable.svelte';
+  import { isNetworkFailure, isUnavailable, outageError, outageMessage } from './outage.js';
   const base = '/photos/api';
   const pages = [
     ['library', 'Timeline'], ['people', 'People'], ['places', 'Places'],
-    ['categories', 'Categories'], ['albums', 'Albums'], ['triage', 'Triage'],
+    ['categories', 'Categories'], ['albums', 'Albums'], ['memories', 'Memories'], ['triage', 'Triage'],
     ['contribute', 'Help improve'], ['suggestions', 'Suggestion box'], ['changelog', 'Changelog'], ['sources', 'Sources'], ['status', 'Status'], ['settings', 'Settings'],
   ];
   const suggestionPages = new Set([...pages.map(([id]) => id).filter(id => id !== 'suggestions'), 'face-backlog', 'face-check', 'face-proposals', 'blind-faces', 'duplicate-preview', 'additional-groups']);
   let suggestionContext = null;
   const filterKeys = ['month', 'start_date', 'end_date', 'person_id', 'person_ids', 'cluster_id',
-    'country', 'region', 'city', 'exact_place', 'label_id', 'album_id', 'visibility', 'original_state', 'sort'];
+    'country', 'region', 'city', 'exact_place', 'exact_region', 'label_id', 'album_id', 'visibility', 'original_state', 'sort'];
   let page = 'library';
   let title = 'Timeline';
   let filter = {};
@@ -42,7 +47,10 @@
   let total = 0;
   // Ordering offered by the last photo response; the toolbar renders this instead of
   // guessing from the route, so every entry to the same results gets the same controls.
-  let ordering = { sort: null, sorts: [] };
+  const sortNames = { date: 'Date taken: newest', date_asc: 'Date taken: oldest', added: 'Date added: newest',
+    added_asc: 'Date added: oldest', updated: 'Last updated', recently_labeled: 'Recently labeled',
+    album: 'Album order', relevance: 'Best match' };
+  let ordering = { sort: null, sorts: [], limited: false };
   let loading = false;
   let refreshingView = false;
   let error = '';
@@ -124,13 +132,11 @@
   $: displayTitle = filter._title || (page === 'places' && placeRegion ? [regionName(placeRegion.region), placeRegion.country || 'Unknown country'].join(', ') : title);
   $: visitName = page === 'suggestions' && filter.id ? `Suggestion #${filter.id}` :
     page === 'search' && submittedQuery ? `Search: ${submittedQuery}` : displayTitle;
-  $: visitDates = filter.month || [...new Set([filter.start_date, filter.end_date].filter(Boolean))].join(' – ');
+  $: visitDates = dateRangeLabel(filter.start_date, filter.end_date, filter.month, true);
   $: visitLabel = visitDates ? `${visitName} · ${visitDates}` : visitName;
   $: visibleCards = page === 'places' ? groupPlaces(cards, placeRegion) : cards;
   $: triageReasons = [...new Set(photos.filter(p => p.group_id == null).map(p => p.junk_reason || 'Needs review'))];
 
-  function regionName(region) { return region || 'Unknown state or region'; }
-  function cityName(city) { return city || 'Unknown city'; }
   function personKey(person) { return person.person_id ? `person-${person.person_id}` : `cluster-${person.cluster_id}`; }
   async function updateMention() {
     query = searchInput.value;
@@ -179,51 +185,54 @@
     mention = null;
     peopleRequest++;
     let carried = grid ? filter : {};
-    let preferredSearchSort = null;
-    if (query.trim() !== submittedQuery.trim() && carried.sort === 'recently_labeled') {
-      preferredSearchSort = carried.sort;
+    if (carried.sort === 'relevance') {
       const { sort, ...otherFilters } = carried;
       carried = otherFilters;
     }
-    navigate(hasSearch(query, carried) ? 'search' : 'library', carried, null, 'push', query, preferredSearchSort);
+    navigate(hasSearch(query, carried) ? 'search' : 'library', carried, null, 'push', query);
   }
-  function groupPlaces(items, selectedRegion) {
-    const groups = new Map();
-    for (const item of items) {
-      const country = item.country || null;
-      const region = item.region || null;
-      const city = item.city || null;
-      if (selectedRegion && (country !== selectedRegion.country || region !== selectedRegion.region)) continue;
-      const key = selectedRegion ? city : JSON.stringify([country, region]);
-      const group = groups.get(key);
-      if (group) {
-        group.photo_count += item.photo_count;
-        if (item.cover_photo_id && (!group.cover_photo_id || item.cover_photo_id < group.cover_photo_id)) group.cover_photo_id = item.cover_photo_id;
-      } else {
-        groups.set(key, { ...item, country, region, city });
-      }
-    }
-    return [...groups.values()].sort((a, b) => {
-      const first = selectedRegion ? a.city : a.region;
-      const second = selectedRegion ? b.city : b.region;
-      return Number(first === null) - Number(second === null) || (first || '').localeCompare(second || '') || (a.country || '').localeCompare(b.country || '');
-    });
-  }
-
   let loadedBuild = null;
   let updateAvailable = false;
+  let unavailable = false;
+  let outageVisible = false;
+  function noteBuild(build) {
+    if (!build) return;
+    loadedBuild ??= build;
+    if (build !== loadedBuild) updateAvailable = true;
+  }
+  function recovered(build) {
+    unavailable = false;
+    outageVisible = false;
+    noteBuild(build);
+    if (error !== outageMessage) return;
+    // A page that failed to load while PhotoHost was away loads again without a manual refresh.
+    error = '';
+    if (!detail && !dialog) navigate(page, filter, placeRegion, 'replace');
+  }
   async function api(path, options = {}, retryCutover = true) {
     const version = pageVersion;
-    const response = await fetchPageData(base + path, {
-      ...options,
-      headers: { 'Content-Type': 'application/json', ...options.headers },
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    }, () => retryCutover && version === pageVersion);
-    const build = response.headers.get('X-PhotoHost-Build');
-    if (build) {
-      loadedBuild ??= build;
-      if (build !== loadedBuild) updateAvailable = true;
+    const method = options.method ?? 'GET';
+    // Nothing is sent while the outage screen is up; it brings the app back when PhotoHost answers.
+    if (unavailable) throw outageError(method);
+    let response;
+    try {
+      response = await fetchPageData(base + path, {
+        ...options,
+        headers: { 'Content-Type': 'application/json', ...options.headers },
+        body: options.body === undefined ? undefined : JSON.stringify(options.body),
+      }, () => retryCutover && version === pageVersion);
+    } catch (e) {
+      if (!isNetworkFailure(e)) throw e;
+      unavailable = true;
+      throw outageError(method);
     }
+    if (isUnavailable(response)) {
+      unavailable = true;
+      const failure = outageError(method);
+      failure.status = response.status;
+      throw failure;
+    }
+    noteBuild(response.headers.get('X-PhotoHost-Build'));
     if (!response.ok) {
       let payload;
       try { payload = await response.json(); } catch { payload = { detail: response.statusText }; }
@@ -322,7 +331,8 @@
   }
   function applyPhotoFilters(nextFilters) {
     const { month, start_date, end_date, person_ids, person_id, cluster_id, sort } = filter;
-    const preserved = { month, start_date, end_date, person_ids, person_id, cluster_id, sort };
+    const preserved = { month, start_date, end_date, person_ids, person_id, cluster_id,
+      sort: sort === 'album' && !nextFilters.album_id ? null : sort };
     return navigate(page, { ...Object.fromEntries(Object.entries(preserved).filter(([, value]) => value)), ...nextFilters });
   }
   function select(id) {
@@ -403,7 +413,7 @@
     }
   }
   // historyMode 'top' is the menu: it adds a history entry like 'push' but starts a fresh breadcrumb trail.
-  async function navigate(next, nextFilter = {}, nextPlaceRegion = next === page && nextFilter === filter ? placeRegion : null, historyMode = 'push', searchQuery = next === page ? submittedQuery : query, preferredSearchSort = null) {
+  async function navigate(next, nextFilter = {}, nextPlaceRegion = next === page && nextFilter === filter ? placeRegion : null, historyMode = 'push', searchQuery = next === page ? submittedQuery : query) {
     const pushing = historyMode === 'push' || historyMode === 'top';
     if (next === 'people' && nextFilter.person_id) {
       // A named person's photos are a person search, so People and @name share one page.
@@ -468,7 +478,7 @@
     removedClusters = new Set();
     faceCheckBanner = false;
     faceCheckAvailable = false;
-    if (!refreshing) { photos = []; cards = []; total = 0; ordering = { sort: null, sorts: [] }; }
+    if (!refreshing) { photos = []; cards = []; total = 0; ordering = { sort: null, sorts: [], limited: false }; }
     error = '';
     if (next === 'sources') clientIdConfigured = null;
     title = pages.find(([id]) => id === next)?.[1] || (next === 'additional-groups' ? 'Additional face groups' : next === 'blind-faces' ? 'Blind face review' : next === 'duplicate-preview' ? 'Review duplicates' : next === 'face-check' ? 'Check face matches' : next === 'face-proposals' ? 'Identify unnamed faces' : next === 'search' ? 'Search' : next === 'face-backlog' ? 'Unknown face backlog' : 'Timeline');
@@ -487,20 +497,8 @@
         const endpoint = searching ? '/search?' : '/photos?';
         const searchParams = searching ? { ...nextFilter, q: submittedQuery } : nextFilter;
         const batchLimit = searching ? 300 : 500;
-        let result = await api(endpoint + params({ ...searchParams, limit: Math.min(batchLimit, photoLimit) }));
+        const result = await api(endpoint + params({ ...searchParams, limit: Math.min(batchLimit, photoLimit) }));
         if (version !== pageVersion) return;
-        // The server, not a second client-side mention parser, decides whether the
-        // previous sort is still available for an edited search.
-        if (searching && preferredSearchSort && result.sorts?.includes(preferredSearchSort)) {
-          searchParams.sort = preferredSearchSort;
-          nextFilter = { ...nextFilter, sort: preferredSearchSort };
-          filter = nextFilter;
-          route.filter = nextFilter;
-          activeRoute = JSON.stringify(route);
-          history.replaceState({ ...history.state, photoHostRoute: route }, '', `${location.pathname}${location.search}${routeHash(route)}`);
-          result = await api(endpoint + params({ ...searchParams, limit: Math.min(batchLimit, photoLimit) }));
-          if (version !== pageVersion) return;
-        }
         while (result.items.length < Math.min(photoLimit, result.total)) {
           const batch = await api(endpoint + params({ ...searchParams, offset: result.items.length, limit: Math.min(batchLimit, photoLimit - result.items.length) }));
           if (version !== pageVersion) return;
@@ -509,7 +507,7 @@
           result.total = batch.total;
         }
         photos = result.items; total = result.total;
-        ordering = { sort: result.sort ?? null, sorts: result.sorts ?? [] };
+        ordering = { sort: result.sort ?? null, sorts: result.sorts ?? [], limited: !!result.match_pool_limited };
         if (searching && !result.text && result.people?.length === 1) title = result.people[0].name;
       } else if (next === 'people' || next === 'face-backlog') {
         await Promise.allSettled([...peopleWrites]);
@@ -603,7 +601,9 @@
   }
   function closeLightbox() { detail = null; lightboxGroup = null; lightboxError = ''; }
   function peopleChanged(photoId) {
-    return ({ faces, tagged }) => { if (detail?.id === photoId) detail = { ...detail, faces, people: tagged }; };
+    return ({ faces, tagged, photoFaceToken }) => {
+      if (detail?.id === photoId) detail = { ...detail, faces, people: tagged, photo_face_token: photoFaceToken };
+    };
   }
   async function step(direction) {
     const items = lightboxGroup || photos;
@@ -673,7 +673,8 @@
       if (type === 'rename-album') await api(`/albums/${item.id}`, { method: 'PATCH', body: { name: dialogValue } });
       if (type === 'delete-album') await api(`/albums/${item.id}`, { method: 'DELETE' });
       if (type === 'split') {
-        await api('/people/split', { method: 'POST', body: { face_ids: [...splitFaces], name: dialogValue } });
+        await api('/people/split', { method: 'POST', body: { face_ids: [...splitFaces], name: dialogValue,
+          ...(detail.photo_face_token ? { photo_face_token: detail.photo_face_token } : {}) } });
         detail = await api(`/photos/${detail.id}`); splitFaces = new Set();
       }
       if (type.endsWith('-album')) albumsLoadedAt = 0;
@@ -816,6 +817,7 @@
   }
 
   function keydown(event) {
+    if (outageVisible) return;
     if (event.target.closest('dialog[open]')) return;
     if (event.key === 'Escape' && dialog) { dialog = null; return; }
     if (mobileNav && event.key === 'Escape') { closeMobileNav(); return; }
@@ -902,17 +904,17 @@
 </script>
 
 <svelte:window on:keydown={keydown}/>
-<div class="app-shell">
+<div class="app-shell" inert={outageVisible}>
   <aside id="site-navigation" bind:this={sidebar} class:mobile-open={mobileNav}>
     <a class="brand" href="#library" on:click|preventDefault={() => navigate('library', {}, null, 'top')}><span class="brand-mark"><Icon name="sun" size={23}/></span>photohost<span class="brand-dot">.</span></a>
     <nav aria-label="Main navigation">
-      {#each pages.slice(0, 6) as [id, label]}
+      {#each pages.slice(0, 7) as [id, label]}
         <button class:active={page === id || (id === 'people' && ['face-backlog', 'face-check', 'face-proposals', 'additional-groups'].includes(page))} on:click={() => navigate(id, {}, null, 'top')}><Icon name={id}/><span>{label}</span></button>
       {/each}
     </nav>
     <div class="sidebar-rule"></div>
     <nav aria-label="Library management">
-      {#each pages.slice(6) as [id, label]}<button class:active={page === id || (id === 'contribute' && page === 'blind-faces')} on:click={() => navigate(id, {}, null, 'top')}><Icon name={id}/><span>{label}</span></button>{/each}
+      {#each pages.slice(7) as [id, label]}<button class:active={page === id || (id === 'contribute' && page === 'blind-faces')} on:click={() => navigate(id, {}, null, 'top')}><Icon name={id}/><span>{label}</span></button>{/each}
     </nav>
   </aside>
   <main on:focusin={event => { if (mobileNav && event.target !== navToggle) mobileNav = false; }}>
@@ -960,24 +962,27 @@
       <div id="photo-selection-actions" class="selection-bar" class:triage-selection-collapsed={page === 'triage' && !triageSelectionOpen}><button class="icon-button" aria-label="Clear selection" on:click={() => selected = new Set()}><Icon name="close" size={18}/></button><strong>{selected.size} selected</strong>
         <button class="button small" on:click={() => selected = new Set(photos.slice(0, 500).map(p => p.id))}>Select loaded · up to 500</button>
         <span class="selection-spacer"></span><select aria-label="Choose an album" bind:value={selectionAlbum}><option value="">Add to album…</option>{#each albums as album}<option value={album.id}>{album.name}</option>{/each}</select><button class="button small" disabled={!selectionAlbum} on:click={() => addToAlbum([...selected])}>Add</button>
-        {#if activeAlbum}<button class="icon-button" title="Move earlier" aria-label="Move earlier" on:click={() => moveSelected(-1)}><Icon name="arrowup"/></button><button class="icon-button" title="Move later" aria-label="Move later" on:click={() => moveSelected(1)}><Icon name="arrowdown"/></button><button class="button small" on:click={removeSelected}>Remove</button>{/if}
+        {#if activeAlbum}
+          {#if ordering.sort === 'album'}<button class="icon-button" title="Move earlier" aria-label="Move earlier" on:click={() => moveSelected(-1)}><Icon name="arrowup"/></button><button class="icon-button" title="Move later" aria-label="Move later" on:click={() => moveSelected(1)}><Icon name="arrowdown"/></button>{/if}
+          <button class="button small" on:click={removeSelected}>Remove</button>
+        {/if}
         <button class="button small" on:click={() => decide([...selected], 'keep')}>Keep <kbd>K</kbd></button><button class="button small danger" on:click={() => decide([...selected], 'junk')}>Junk <kbd>J</kbd></button>
       </div>
     {/if}
     {#if grid}
-      <div class="grid-toolbar"><span><strong>{total.toLocaleString()}</strong> {page === 'search' ? 'matches' : 'photos'}</span>
+      <div class="grid-toolbar" class:timeline-toolbar={page === 'library'}>
+        <span class="grid-count">{ordering.limited ? 'Top ' : ''}<strong>{total.toLocaleString()}</strong> {page === 'search' ? 'matches' : 'photos'}{#if page === 'library' && visitDates}<span class="timeline-date-summary">{` · ${visitDates}`}</span>{/if}</span>
         <DateRange start={filter.start_date} end={filter.end_date} month={filter.month} onapply={filterDates}/>
-        {#if ordering.sorts.includes('recently_labeled')}
-          <label>Sort <select aria-label="Sort photos" value={filter.sort || 'date'} on:change={event => navigate(page, { ...filter, sort: event.currentTarget.value })}>
-            <option value="date">Date taken</option>
-            <option value="recently_labeled">Recently labeled</option>
+        {#if ordering.sorts.length > 1}
+          <label class="photo-sort"><span>Sort</span> <select aria-label="Sort photos" value={ordering.sort} on:change={event => navigate(page, { ...filter, sort: event.currentTarget.value }, placeRegion)}>
+            {#each ordering.sorts as sort}<option value={sort}>{sortNames[sort]}</option>{/each}
           </select></label>
         {/if}
         {#if page === 'library' || page === 'search'}<PhotoFilters {filter} {albums} request={api} onapply={applyPhotoFilters}/>{/if}
         {#if activeAlbum}<button class="text-button" on:click={() => showDialog('rename-album', activeAlbum.name, activeAlbum)}>Rename</button><button class="text-button danger" on:click={() => showDialog('delete-album', '', activeAlbum)}>Delete album</button>{/if}
       </div>
       {#if photos.length}
-        <Gallery {photos} {selected} onopen={open} onselect={select} onmore={loadMore} {loading} grouped={ordering.sort === 'date'} hasMore={photos.length < total}/>
+        <Gallery {photos} {selected} onopen={open} onselect={select} onmore={loadMore} {loading} grouped={['date', 'date_asc'].includes(ordering.sort)} hasMore={photos.length < total}/>
       {:else if loading}<div class="loading-state"><div class="spinner"></div><p>Loading photos…</p></div>
       {:else}<div class="empty-state"><h2>{page === 'search' ? (hasSearch(query, filter) ? 'No matching photos' : 'Search photos') : filter.album_id ? 'No photos in this album' : 'No photos'}</h2><p>{page === 'search' ? (hasSearch(query, filter) ? 'Try another search.' : 'Enter a search term.') : filter.album_id ? 'Select photos from a grid to add them.' : Object.keys(filter).length ? 'No photos match these filters.' : 'Connect a OneDrive folder to import photos.'}</p>{#if page === 'library' && !Object.keys(filter).length}<button class="button primary" on:click={() => navigate('sources')}><Icon name="plus" size={17}/>Connect OneDrive</button>{/if}</div>{/if}
     {:else if loading && !refreshingView}<div class="loading-state"><div class="spinner"></div><p>Loading…</p></div>
@@ -1078,6 +1083,8 @@
       <Contributions request={api} {navigate} additionalEmpty={additionalPage !== null && !additionalCount} onrefresh={() => checkAdditionalGroups(true)}/>
     {:else if page === 'changelog'}
       <Changelog request={api}/>
+    {:else if page === 'memories'}
+      <Memories request={api} {navigate}/>
     {:else if page === 'suggestions'}
       {#key filter.id || 'list'}<Suggestions request={api} {navigate} id={filter.id || null} contextPage={suggestionContext} obscured={!!(mobileNav || (mention && searchFocused))}/>{/key}
     {:else if page === 'blind-faces'}
@@ -1172,7 +1179,7 @@
 </div>
 
 {#if detail}
-  <div class="lightbox" role="dialog" aria-modal="true" aria-label="Photograph viewer" tabindex="-1" use:focusModal>
+  <div class="lightbox" role="dialog" aria-modal="true" aria-label="Photograph viewer" tabindex="-1" inert={outageVisible} use:focusModal>
     {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
     <div class="lightbox-toolbar"><button class="icon-button" aria-label="Close photograph" on:click={closeLightbox}><Icon name="close"/></button><span>{date(detail.sort_at)}</span><div class="toolbar-spacer"></div>{#if page === 'triage'}<TriageRotation bind:turn={triageTurn}/>{/if}<button class="button dark" on:click={() => decide([detail.id], 'keep')}><Icon name="check" size={16}/>Keep</button><button class="button dark" on:click={() => decide([detail.id], 'junk')}><Icon name="trash" size={16}/>Junk</button><button class="icon-button" aria-label="Toggle photo information" on:click={() => showMetadata = !showMetadata}><Icon name="info"/></button></div>
     <div class="lightbox-body"><div class="lightbox-image"><button class="previous icon-button" aria-label="Previous photograph" on:click={() => step(-1)}><Icon name="back"/></button>
@@ -1185,7 +1192,7 @@
       {#if showMetadata}<div class="metadata"><h2>Photo details</h2><dl><dt>Taken</dt><dd>{date(detail.taken_at_local || detail.sort_at)}<small>{detail.taken_at_source ? `From ${detail.taken_at_source}` : 'Import date; capture date unknown'}</small></dd><dt>Camera</dt><dd>{[detail.camera_make, detail.camera_model].filter(Boolean).join(' ') || 'Not recorded'}</dd><dt>Image</dt><dd>{detail.width || '?'} × {detail.height || '?'} · {detail.ext.toUpperCase()} · {formatBytes(detail.bytes)}</dd><dt>Location</dt><dd>{[detail.city, detail.region, detail.country].filter(Boolean).join(', ') || 'Not recorded'}{#if detail.lat != null}<small>{detail.lat.toFixed(5)}, {detail.lon?.toFixed(5)}</small>{/if}{#if detail.city || detail.region || detail.country}<small>Location data: <a href="https://www.geonames.org/" target="_blank" rel="noreferrer">GeoNames</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a> (derived)</small>{/if}</dd><dt>Original</dt><dd>{detail.original_state}{#if detail.original_state === 'present'}<a href={detail.original_url} target="_blank" rel="noreferrer">Open original ↗</a>{/if}</dd></dl>
         {#if detail.source_items.length}<h3>In OneDrive</h3>{#each detail.source_items as item}<p class="source-path">{item.path}{item.remote_deleted ? ' (removed remotely)' : ''}</p>{/each}{/if}
         <h3>People in this photo</h3>
-          {#key detail.id}<FaceLabels faces={detail.faces} tagged={detail.people || []} photoId={detail.id} {api} onchanged={peopleChanged(detail.id)}/>{/key}
+          {#key detail.id}<FaceLabels faces={detail.faces} tagged={detail.people || []} photoId={detail.id} photoFaceToken={detail.photo_face_token || null} {api} onchanged={peopleChanged(detail.id)}/>{/key}
           {#if detail.faces.length}<details><summary>Split into a new person</summary><p class="muted small-copy">Select faces to split them into a new person.</p>{#each detail.faces as face}<label class="face-row"><input type="checkbox" checked={splitFaces.has(face.id)} on:change={() => { splitFaces = new Set(splitFaces); splitFaces.has(face.id) ? splitFaces.delete(face.id) : splitFaces.add(face.id); }}/><img use:mediaImage={`/photos/media/face/${face.id}`} alt="" loading="lazy"/><span>{face.name || 'Unknown'}</span></label>{/each}<button class="button small" disabled={!splitFaces.size} on:click={() => showDialog('split')}>          Split selected into new person</button></details>{/if}
         {#key detail.id}<PhotoCategories request={api} photo={detail} onbrowse={label => { closeLightbox(); navigate('categories', { label_id: label.id, _title: label.name }); }}/>{/key}
         <h3>Albums</h3><div class="tags">{#each detail.albums as album}<span>{album.name}</span>{/each}</div><div class="album-picker"><select aria-label="Album for this photograph" bind:value={albumTarget}><option value="">Choose album…</option>{#each albums as album}<option value={album.id}>{album.name}</option>{/each}</select><button class="button small" disabled={!albumTarget} on:click={() => addToAlbum([detail.id], albumTarget)}>Add</button></div>
@@ -1197,6 +1204,7 @@
 {/if}
 
 {#if dialog}
-  <div class="modal-backdrop" role="presentation"><div class="modal" role="dialog" aria-modal="true" aria-label={dialog.type === 'delete-album' ? 'Delete album' : dialog.type === 'new-album' ? 'New album' : dialog.type === 'split' ? 'Split person' : 'Name'} tabindex="-1" use:focusModal={['name-person', 'name-people'].includes(dialog.type) ? 'input' : null}><form on:submit|preventDefault={submitDialog}><div class="section-title"><h2>{dialog.type === 'delete-album' ? 'Delete album?' : dialog.type === 'new-album' ? 'New album' : dialog.type === 'split' ? 'Split person' : 'Name'}</h2><button class="icon-button" type="button" aria-label="Close dialog" on:click={() => dialog = null}><Icon name="close"/></button></div>{#if error}<p class="danger" role="alert">{error}</p>{/if}{#if dialog.type === 'name-people'}<p>Apply one name to {selectedClusters.size} selected face groups.</p>{/if}{#if dialog.type === 'delete-album'}<p>Delete “{dialog.item.name}”? Photos will remain in the library.</p>{:else}<label>Name<input bind:value={dialogValue} maxlength="160" placeholder={dialog.type.includes('person') || dialog.type === 'name-people' || dialog.type === 'split' ? 'Person name' : 'Album name'} required/></label>{/if}<div class="button-row"><button class="button subtle" type="button" on:click={() => dialog = null}>Cancel</button><button class="button primary" type="submit" disabled={bulkBusy}>{dialog.type === 'delete-album' ? 'Delete album' : 'Save'}</button></div></form></div></div>
+  <div class="modal-backdrop" role="presentation" inert={outageVisible}><div class="modal" role="dialog" aria-modal="true" aria-label={dialog.type === 'delete-album' ? 'Delete album' : dialog.type === 'new-album' ? 'New album' : dialog.type === 'split' ? 'Split person' : 'Name'} tabindex="-1" use:focusModal={['name-person', 'name-people'].includes(dialog.type) ? 'input' : null}><form on:submit|preventDefault={submitDialog}><div class="section-title"><h2>{dialog.type === 'delete-album' ? 'Delete album?' : dialog.type === 'new-album' ? 'New album' : dialog.type === 'split' ? 'Split person' : 'Name'}</h2><button class="icon-button" type="button" aria-label="Close dialog" on:click={() => dialog = null}><Icon name="close"/></button></div>{#if error}<p class="danger" role="alert">{error}</p>{/if}{#if dialog.type === 'name-people'}<p>Apply one name to {selectedClusters.size} selected face groups.</p>{/if}{#if dialog.type === 'delete-album'}<p>Delete “{dialog.item.name}”? Photos will remain in the library.</p>{:else}<label>Name<input bind:value={dialogValue} maxlength="160" placeholder={dialog.type.includes('person') || dialog.type === 'name-people' || dialog.type === 'split' ? 'Person name' : 'Album name'} required/></label>{/if}<div class="button-row"><button class="button subtle" type="button" on:click={() => dialog = null}>Cancel</button><button class="button primary" type="submit" disabled={bulkBusy}>{dialog.type === 'delete-album' ? 'Delete album' : 'Save'}</button></div></form></div></div>
 {/if}
 {#if toast}<div class="toast" role="status"><Icon name="check" size={18}/>{toast}</div>{/if}
+{#if unavailable}<Unavailable bind:visible={outageVisible} onrecovered={recovered}/>{/if}

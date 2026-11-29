@@ -15,7 +15,7 @@ import weakref
 from contextlib import asynccontextmanager
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Callable, Literal, NamedTuple
+from typing import Annotated, Callable, Literal, NamedTuple, get_args
 from uuid import uuid4
 
 import anyio
@@ -39,6 +39,7 @@ from .blind_faces import available as blind_faces_available, register as registe
 from .face_proposals import eligible_proposals
 from .search import ModelUnavailable, TextEncoder, parse_people_query
 from .review_priority import load_face_priority
+from .memories import register as register_memories
 from .suggestions import register as register_suggestions
 
 PREFIX = "/photos"
@@ -132,9 +133,11 @@ class ReadBudget:
 
     def restart(self):
         self.deadline = time.monotonic() + self.seconds
+        self.interrupted = False
 
     def __call__(self):
-        return time.monotonic() > self.deadline
+        self.interrupted = time.monotonic() > self.deadline
+        return self.interrupted
 
 
 class ServerBusy(Exception):
@@ -169,7 +172,7 @@ class RequestSlots:
 def open_request_db(request):
     # sqlite-vec's embedding chunks exceed the default 2 MiB page cache, causing
     # repeated reads during a full face-check scan. Other requests keep the default.
-    cache_size_kib = 8192 if request.method == "POST" and request.url.path == API + "/face-check/queue" else None
+    cache_size_kib = 65536 if request.method == "POST" and request.url.path == API + "/face-check/queue" else None
     db = connect("api", request.app.state.db_path, check_same_thread=False, cache_size_kib=cache_size_kib)
     if request.method in SAFE_METHODS:
         request.state.read_budget = ReadBudget(request.app.state.query_budget)
@@ -290,7 +293,11 @@ class Merge(GroupPreviews):
     cluster_ids: list[int] = Field(default_factory=list, max_length=100)
 
 
-class Split(Input):
+class PhotoFaceEdit(Input):
+    photo_face_token: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+
+
+class Split(PhotoFaceEdit):
     face_ids: list[int] = Field(min_length=1, max_length=500)
     name: str | None = Field(default=None, max_length=160)
 
@@ -306,7 +313,7 @@ class SuggestionUndo(Input):
     review_id: int = Field(gt=0)
 
 
-class FaceLabel(Input):
+class FaceLabel(PhotoFaceEdit):
     person_id: int | None
     picker_prior_person_id: int | None = None
 
@@ -372,6 +379,29 @@ def rows(db, sql, args=()):
 
 
 VEC_KNN_MAX = 4096  # sqlite-vec's largest k
+SORTED_TEXT_MATCHES = 300
+CommonSort = Literal["date", "date_asc", "added", "added_asc", "updated", "recently_labeled"]
+PhotoSort = Literal[CommonSort, "album", "relevance"]
+
+
+def photo_order(sort, people):
+    tie = "p.sort_at DESC,p.id DESC"
+    if sort == "recently_labeled":
+        scope = f" AND pe.id IN ({marks(people)})" if people else ""
+        return f"""(SELECT max(stamp) FROM (
+            SELECT fp.person_id,t.labeled_at AS stamp FROM v_face_person fp
+            JOIN face_label_times t ON t.face_id=fp.face_id WHERE fp.photo_id=p.id
+            UNION ALL
+            SELECT person_id,strftime('%Y-%m-%dT%H:%M:%fZ',added_at)
+            FROM photo_people WHERE photo_id=p.id
+        ) labels JOIN people pe ON pe.id=labels.person_id
+        WHERE pe.owner_id=p.owner_id AND pe.hidden=0{scope}) DESC,{tie}""", people
+    return {
+        "date": tie, "date_asc": "p.sort_at,p.id",
+        "added": "p.ingested_at DESC,p.id DESC", "added_asc": "p.ingested_at,p.id",
+        "updated": f"p.library_updated_at DESC,{tie}",
+        "album": "ap.position,p.id",
+    }[sort], []
 
 
 def nearest_photos(db, vector, candidates, args, offset, limit):
@@ -613,7 +643,7 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
                 threading.Thread(target=prewarm_text_encoder, args=(encoder, app.state.text_prewarm_delay),
                                  name="text-prewarm", daemon=True).start()
         # The first face-check batch in a new process otherwise rescores the whole review pool.
-        if app.state.db_path and os.environ.get("PHOTOHOST_FACE_CHECK_PREWARM", "1") != "0":
+        if os.environ.get("PHOTOHOST_FACE_CHECK_PREWARM", "1") != "0":
             if slot:
                 await asyncio.to_thread(prewarm_face_check, False)
             else:
@@ -647,6 +677,7 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
     app.state.allowed_hosts = frozenset(allowed_hosts) if allowed_hosts is not None else allowed_hosts_from_env()
     app.state.changelog = changelog or CHANGELOG_PATH
     register_suggestions(app, database, current_user)
+    register_memories(app, database, current_user, photo_json)
 
     @app.middleware("http")
     async def cache_policy(request, call_next):
@@ -679,10 +710,24 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
 
     @app.exception_handler(sqlite3.OperationalError)
     async def read_budget_exceeded(request, exc):
-        if str(exc) != "interrupted":
+        message = str(exc)
+        client_gone = getattr(request.state, "client_gone", False)
+        budget = getattr(request.state, "read_budget", None)
+        cancelled = client_gone or (budget is not None and budget.interrupted)
+        # vec0 replaces SQLITE_INTERRUPT from its chunk reads with these SQLITE_ERROR wrappers.
+        masked_interrupt = (getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_ERROR
+                            and cancelled
+                            and (message == "chunks iter error"
+                                 or (message.startswith("could not open vectors blob for chunk ")
+                                     and message.removeprefix("could not open vectors blob for chunk ").isdigit())))
+        if message != "interrupted" and not masked_interrupt:
             raise exc
-        if getattr(request.state, "client_gone", False):
-            LOG.info("Stopped %s %s after the client disconnected", request.method, request.url.path)
+        if masked_interrupt:
+            LOG.info("SQLite vector read stopped after cancellation: %s", message)
+        if client_gone:
+            route = request.scope.get("route")
+            LOG.info("Stopped %s %s after the client disconnected", request.method,
+                     getattr(route, "path", "/{other}"))
             return Response(status_code=499, headers=NO_CACHE)
         seconds = app.state.query_budget
         LOG.warning("Stopped %s %s after the %s s read budget", request.method, request.url.path, seconds)
@@ -731,28 +776,32 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
         person_ids: list[int] = Query(default=[], max_length=100, description="Repeat to match every selected person's tags (AND)."),
         country: str | None = None, region: str | None = None, city: str | None = None,
         exact_place: bool = Query(False, description="Match all place components; omitted or empty components match missing values."),
+        exact_region: bool = Query(False, description="Match a Places state group, including missing country or region, without requiring a city."),
         label_id: int | None = None, album_id: int | None = None,
         visibility: Literal["active", "junk", "all"] = "active",
         original_state: Literal["present", "purged", "unrecoverable"] | None = None,
-        sort: Literal["date", "recently_labeled"] = Query("date", description="Recently labeled requires exactly one selected person (person_id, person_ids or one search mention); newest face assignment, confirmation or manual person tag first. Undated historical assignments sort last."),
+        sort: PhotoSort | None = Query(None, description="Defaults to relevance for text, album position within an album, otherwise newest date taken. Non-relevance text sorts order the 300 closest matches. Recently labeled uses current visible people, limited to selected people when specified."),
     ):
         # Returns a builder so /search can add its @mentions as ordinary person filters:
         # every person-scoped view then shares one filter, ordering and sort-choice path.
-        return lambda mentioned=(): build_photo_filters(
+        return lambda mentioned=(), text="": build_photo_filters(
             db, owner, month, start_date, end_date, [*person_ids, *([person_id] if person_id is not None else []), *mentioned],
-            cluster_id, country, region, city, exact_place, label_id, album_id, visibility, original_state, sort)
+            cluster_id, country, region, city, exact_place, exact_region, label_id, album_id, visibility, original_state, sort, text)
 
     def build_photo_filters(db, owner, month, start_date, end_date, person_ids, cluster_id, country, region, city,
-                            exact_place, label_id, album_id, visibility, original_state, sort):
+                            exact_place, exact_region, label_id, album_id, visibility, original_state, sort, text):
         where, args = ["p.owner_id=?", "p.thumbs_ready_at IS NOT NULL"], [owner]
         if visibility != "all":
             where.append("p.visibility='active'" if visibility == "active" else "p.visibility<>'active'")
         for column, value in (("country", country), ("region", region), ("city", city)):
-            if exact_place and not value:
+            if not value and (exact_place or (exact_region and column != "city")):
                 where.append(f"COALESCE(p.{column}, '')=''")
             elif value is not None:
                 where.append(f"p.{column}=?")
                 args.append(value)
+        if exact_region and not exact_place and not country and not region:
+            # The unknown state/country group in Places contains city-only photos, not unlocated photos.
+            where.append("NULLIF(p.city,'') IS NOT NULL")
         if original_state is not None:
             where.append("p.original_state=?")
             args.append(original_state)
@@ -787,40 +836,48 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
         if label_id is not None:
             where.append("p.id IN (SELECT photo_id FROM v_photo_labels WHERE label_id=? AND included=1)")
             args.append(label_id)
-        join, order, applied = "", "p.sort_at DESC,p.id DESC", "date"
-        sorts = ["date", "recently_labeled"] if len(people) == 1 else ["date"]
+        join = ""
+        sorts = list(get_args(CommonSort))
         if album_id is not None:
             owned(db, "albums", album_id, owner)
             join = " JOIN album_photos ap ON ap.photo_id=p.id AND ap.album_id=?"
             args.insert(0, album_id)
-            order, applied = "ap.position,p.id", "album"
-        if sort == "recently_labeled":
-            if len(people) != 1:
-                raise HTTPException(422, "Recently labeled requires exactly one person.")
-            person_id = people[0]
-            join = """ LEFT JOIN (
-                SELECT photo_id,max(labeled_at) AS labeled_at FROM (
-                    SELECT fp.photo_id,t.labeled_at FROM v_face_person fp
-                    JOIN face_label_times t ON t.face_id=fp.face_id WHERE fp.person_id=?
-                    UNION ALL
-                    SELECT photo_id,strftime('%Y-%m-%dT%H:%M:%fZ',added_at)
-                    FROM photo_people WHERE person_id=?
-                ) GROUP BY photo_id
-            ) label_times ON label_times.photo_id=p.id""" + join
-            args[:0] = [person_id, person_id]
-            order, applied = "label_times.labeled_at DESC,p.sort_at DESC,p.id DESC", "recently_labeled"
-        return where, args, join, order, {"sort": applied, "sorts": sorts}, people
+            sorts.insert(0, "album")
+        if text:
+            sorts.insert(0, "relevance")
+        applied = sort or sorts[0]
+        if applied not in sorts:
+            raise HTTPException(422, "Relevance requires search words." if applied == "relevance" else "Album order requires an album.")
+        return f"FROM photos p{join} WHERE {' AND '.join(where)}", args, {"sort": applied, "sorts": sorts}, people
+
+    def browse_page(db, source, args, ordering, people, limit, offset):
+        order, order_args = photo_order(ordering["sort"], people)
+        total = db.execute(f"SELECT count(*) {source}", args).fetchone()[0]
+        items = rows(db, f"SELECT p.* {source} ORDER BY {order} LIMIT ? OFFSET ?", [*args, *order_args, limit, offset])
+        return {"items": [photo_json(p) for p in items], "total": total, **ordering}
 
     @app.get(API + "/photos")
     def photos(
         db: DB, filters: Annotated[Callable, Depends(photo_filters)],
         offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500),
     ):
-        where, args, join, order, ordering, _ = filters()
-        clause = " AND ".join(where)
-        count = db.execute(f"SELECT count(*) FROM photos p{join} WHERE {clause}", args).fetchone()[0]
-        result = rows(db, f"SELECT p.* FROM photos p{join} WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?", [*args, limit, offset])
-        return {"items": [photo_json(p) for p in result], "total": count, "offset": offset, "limit": limit, **ordering}
+        return {**browse_page(db, *filters(), limit, offset), "offset": offset, "limit": limit}
+
+    def photo_faces(db, owner, photo_id):
+        return rows(db, """SELECT f.*,fp.person_id,fp.unnamed_cluster_id,pe.name,
+            (o.face_id IS NULL AND coalesce(l.verified,0)=0 AND (fp.person_id IS NULL OR pe.name<>'')
+             AND NOT EXISTS (SELECT 1 FROM face_label_rejections n WHERE n.face_id=f.id)) AS confirmable
+            FROM faces f JOIN photos p ON p.id=f.photo_id JOIN v_face_person fp ON fp.face_id=f.id
+            LEFT JOIN people pe ON pe.id=fp.person_id AND pe.owner_id=p.owner_id
+            LEFT JOIN face_overrides o ON o.face_id=f.id LEFT JOIN face_labels l ON l.face_id=f.id
+            WHERE f.photo_id=? AND p.owner_id=? AND (fp.person_id IS NULL OR pe.hidden=0)
+            ORDER BY f.id""", (photo_id, owner))
+
+    def photo_face_token(owner, photo_id, faces):
+        if len(faces) > 1 and any(f["confirmable"] for f in faces):
+            return hashlib.sha256(json.dumps([owner, photo_id, faces], sort_keys=True,
+                                             separators=(",", ":")).encode()).hexdigest()
+        return None
 
     @app.get(API + "/photos/{photo_id}")
     def photo_detail(photo_id: int, db: DB, owner: Owner):
@@ -829,10 +886,11 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
                               "FROM v_photo_labels pl JOIN labels l ON l.id=pl.label_id "
                               "JOIN photos p ON p.id=pl.photo_id WHERE pl.photo_id=? AND p.owner_id=? "
                               "ORDER BY pl.included DESC,l.name", (photo_id, owner))
-        photo["faces"] = rows(db, "SELECT f.*,fp.person_id,fp.unnamed_cluster_id,pe.name FROM faces f "
-                             "JOIN photos p ON p.id=f.photo_id JOIN v_face_person fp ON fp.face_id=f.id "
-                             "LEFT JOIN people pe ON pe.id=fp.person_id AND pe.owner_id=p.owner_id "
-                             "WHERE f.photo_id=? AND p.owner_id=? AND coalesce(pe.hidden,0)=0", (photo_id, owner))
+        photo["faces"] = photo_faces(db, owner, photo_id)
+        if face_feedback_enabled(db) and (token := photo_face_token(owner, photo_id, photo["faces"])):
+            photo["photo_face_token"] = token
+        for face in photo["faces"]:
+            del face["confirmable"]
         photo["people"] = tagged_people(db, photo_id, owner)
         photo["source_items"] = rows(db, "SELECT si.path,si.name,s.path AS source_path,si.remote_deleted FROM source_items si "
                                     "JOIN sources s ON s.id=si.source_id JOIN photos p ON p.id=si.photo_id "
@@ -1071,9 +1129,10 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
         return {"updated": len(items)}
 
     @app.get(API + "/places")
-    def places(db: DB, owner: Owner):
+    def places(db: DB, owner: Owner, include_junk: bool = False):
+        visibility = "" if include_junk else "AND visibility='active'"
         return {"items": rows(db, "SELECT country,region,city,count(*) AS photo_count,min(id) AS cover_photo_id FROM photos "
-                             "WHERE owner_id=? AND visibility='active' AND thumbs_ready_at IS NOT NULL AND (NULLIF(country,'') IS NOT NULL OR "
+                             f"WHERE owner_id=? {visibility} AND thumbs_ready_at IS NOT NULL AND (NULLIF(country,'') IS NOT NULL OR "
                              "NULLIF(region,'') IS NOT NULL OR NULLIF(city,'') IS NOT NULL) "
                              "GROUP BY country,region,city ORDER BY country,region,city", (owner,))}
 
@@ -1126,18 +1185,13 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
             text, mentioned = parse_people_query(query, visible)
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-        where, args, join, order, ordering, person_ids = filters(mentioned)
+        source, args, ordering, person_ids = filters(mentioned, text)
         if not query and not person_ids:
             raise HTTPException(422, "Search must contain between 1 and 500 characters")
         names = {person["id"]: person["name"] for person in visible}
         meta = {"query": query, "text": text, "people": [{"id": i, "name": names[i]} for i in person_ids if i in names]}
-        clause = " AND ".join(where)
         if not text:
-            total = db.execute(f"SELECT count(*) FROM photos p{join} WHERE {clause}", args).fetchone()[0]
-            items = rows(db, f"SELECT p.* FROM photos p{join} WHERE {clause} ORDER BY {order} LIMIT ? OFFSET ?", [*args, limit, offset])
-            return {"items": [photo_json(p) for p in items], "total": total, **meta, **ordering}
-        if ordering["sort"] == "recently_labeled":
-            raise HTTPException(422, "Recently labeled is available for person searches without other words.")
+            return {**browse_page(db, source, args, ordering, person_ids, limit, offset), **meta}
         try:
             embedding = app.state.text_encoder(text)
         except ModelUnavailable as exc:
@@ -1150,18 +1204,33 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
         # Filter within the KNN candidate relation, before LIMIT, so another owner's
         # nearest vectors cannot starve this owner's results.
         # Counting via the vec0 primary key avoids reading embeddings (a vec0 scan costs ~6 s at 23k).
-        total = db.execute(f"SELECT count(*) FROM photos p{join} WHERE {clause} "
+        total = db.execute(f"SELECT count(*) {source} "
                            "AND p.id IN (SELECT photo_id FROM vec_photos)", args).fetchone()[0]
-        ranked = nearest_photos(db, vector, f"SELECT p.id FROM photos p{join} WHERE {clause}", args, offset, limit)
+        # A word search scores every embedded photo. Reordering the entire library would
+        # erase the words' effect; reorder a stable set of best matches, never just one page.
+        relevance = ordering["sort"] == "relevance"
+        start, size = (offset, limit) if relevance else (0, SORTED_TEXT_MATCHES)
+        ranked = nearest_photos(db, vector, f"SELECT p.id {source}", args, start, size)
         if ranked is None:
-            source = f" FROM vec_photos v JOIN photos p ON p.id=v.photo_id{join} WHERE {clause}"
-            items = rows(db, "SELECT p.*,vec_distance_cosine(v.embedding,?) AS distance" + source +
-                         " ORDER BY distance,p.id LIMIT ? OFFSET ?", [vector, *args, limit, offset])
+            hits = rows(db, "SELECT v.photo_id,vec_distance_cosine(v.embedding,?) AS distance FROM vec_photos v "
+                        f"WHERE v.photo_id IN (SELECT p.id {source}) ORDER BY distance,v.photo_id LIMIT ? OFFSET ?",
+                        [vector, *args, size, start])
+            distances = {hit["photo_id"]: hit["distance"] for hit in hits}
         else:
-            found = {p["id"]: p for p in rows(
-                db, f"SELECT * FROM photos WHERE id IN ({','.join('?' * len(ranked))})", [i for i, _ in ranked])} if ranked else {}
-            items = [{**found[i], "distance": d} for i, d in ranked]
-        return {"items": [photo_json(p) for p in items], "total": total, **meta, "sort": "relevance", "sorts": ["relevance"]}
+            distances = dict(ranked)
+        if not relevance:
+            meta["match_pool_limited"] = total > size
+            total = len(distances)
+        if not distances:
+            items = []
+        elif relevance:
+            found = {p["id"]: p for p in rows(db, f"SELECT * FROM photos WHERE id IN ({marks(distances)})", list(distances))}
+            items = [found[i] for i in distances]
+        else:
+            order, order_args = photo_order(ordering["sort"], person_ids)
+            items = rows(db, f"SELECT p.* {source} AND p.id IN ({marks(distances)}) ORDER BY {order} LIMIT ? OFFSET ?",
+                         [*args, *distances, *order_args, limit, offset])
+        return {"items": [photo_json({**p, "distance": distances[p["id"]]}) for p in items], "total": total, **meta, **ordering}
 
     def unknown_groups(db, owner, after=None, limit=None):
         bounds = ""
@@ -1315,7 +1384,8 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
 
     def face_state(db, face_id, owner):
         return db.execute("""
-            SELECT fp.person_id,fp.cluster_id,
+            SELECT fp.person_id,fp.cluster_id,f.photo_id,
+                (pc.face_id IS NOT NULL AND pc.cluster_id IS fp.cluster_id AND pc.person_id IS fp.person_id) photo_confirmed,
                 CASE WHEN l.verified=1 AND l.person_id IS fp.person_id
                           AND (l.person_id IS NOT NULL OR o.face_id IS NOT NULL) THEN 'verified_label'
                      WHEN o.face_id IS NOT NULL THEN 'override'
@@ -1323,6 +1393,7 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
                      ELSE 'unassigned' END AS prior_basis
             FROM faces f JOIN photos p ON p.id=f.photo_id JOIN v_face_person fp ON fp.face_id=f.id
             LEFT JOIN face_overrides o ON o.face_id=f.id LEFT JOIN face_labels l ON l.face_id=f.id
+            LEFT JOIN photo_face_confirmations pc ON pc.face_id=f.id AND pc.superseded_at IS NULL
             WHERE f.id=? AND p.owner_id=?""", (face_id, owner)).fetchone()
 
     def named_choice(db, person_id, owner):
@@ -1335,14 +1406,17 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
         """Explicit sources certify the decision; an unspecified client only overrides."""
         explicit = source != "unspecified"
         if face_feedback_enabled(db):
+            basis = face["prior_basis"]
+            if source == "picker_v1" and face["photo_confirmed"]:
+                basis = "unassigned" if face["person_id"] is None else "cluster_mapping"
             db.execute("""
                 INSERT INTO face_correction_events
                    (face_id,source,prior_person_id,new_person_id,prior_basis,prediction_id,reviewed_at)
                 VALUES (?,?,?,?,?,(SELECT id FROM face_named_predictions WHERE face_id=?
                           AND cluster_id=? AND person_id=? AND ?='cluster_mapping'
                           ORDER BY id DESC LIMIT 1),?)""",
-                (face_id, source, face["person_id"], person_id, face["prior_basis"],
-                 face_id, face["cluster_id"], face["person_id"], face["prior_basis"], utcnow()))
+                (face_id, source, face["person_id"], person_id, basis,
+                 face_id, face["cluster_id"], face["person_id"], basis, utcnow()))
         apply_face_label(db, face_id, face, person_id, explicit)
 
     def apply_face_label(db, face_id, face, person_id, explicit):
@@ -1362,6 +1436,25 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
                        "ON CONFLICT(face_id) DO UPDATE SET person_id=excluded.person_id,"
                        "labeled_at=excluded.labeled_at,verified=0", (face_id, person_id, utcnow()))
 
+    def confirm_photo_context(db, owner, photo_id, edited_ids, token):
+        if not token or not face_feedback_enabled(db):
+            return {}
+        faces = photo_faces(db, owner, photo_id)
+        edited = set(edited_ids)
+        if token != photo_face_token(owner, photo_id, faces) or not edited <= {f["id"] for f in faces}:
+            return {"photo_context_changed": True}
+        now, key = utcnow(), uuid4().hex
+        peers = [f for f in faces if f["confirmable"] and f["id"] not in edited]
+        for f in peers:
+            db.execute("INSERT INTO face_overrides VALUES (?,?)", (f["id"], f["person_id"]))
+            db.execute("""INSERT INTO face_labels(face_id,person_id,labeled_at,verified) VALUES (?,?,?,1)
+                ON CONFLICT(face_id) DO UPDATE SET person_id=excluded.person_id,labeled_at=excluded.labeled_at,verified=1""",
+                       (f["id"], f["person_id"], now))
+            db.execute("""INSERT INTO photo_face_confirmations
+                (edit_key,edited_face_id,face_id,person_id,cluster_id,confirmed_at) VALUES (?,?,?,?,?,?)""",
+                       (key, edited_ids[0], f["id"], f["person_id"], f["cluster_id"], now))
+        return {"other_faces_confirmed": len(peers)}
+
     @app.patch(API + "/faces/{face_id}/label")
     def relabel_face(face_id: int, body: FaceLabel, db: DB, owner: Owner):
         with transaction(db):
@@ -1372,9 +1465,12 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
             picker = "picker_prior_person_id" in body.model_fields_set
             if picker and body.picker_prior_person_id != face["person_id"]:
                 raise HTTPException(409, "This face changed. Reopen the photo before choosing a person.")
+            if body.photo_face_token and not picker:
+                raise HTTPException(422, "A photo confirmation requires the face picker's prior identity.")
+            confirmation = confirm_photo_context(db, owner, face["photo_id"], [face_id], body.photo_face_token)
             save_face_label(db, face_id, face, body.person_id, "picker_v1" if picker else "unspecified")
         return {"id": face_id, "person_id": body.person_id, "name": person["name"] if person else None,
-                "unnamed_cluster_id": None}
+                "unnamed_cluster_id": None, **confirmation}
 
     # Face check: a stable random sample of named faces that only inherited their
     # identity from an automatic cluster. Faces with any explicit decision are excluded.
@@ -1519,7 +1615,7 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
                 if background:
                     os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
             started = time.monotonic()
-            db = connect("api", app.state.db_path)
+            db = connect("api", app.state.db_path, cache_size_kib=65536)
             try:
                 settings = settings_values(db)
                 last = db.execute("SELECT owner_id FROM face_check_events ORDER BY id DESC LIMIT 1").fetchone()
@@ -1713,9 +1809,10 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
     @app.post(API + "/face-check/queue")
     def face_check_queue(body: FaceCheckQueue, db: DB, owner: Owner):
         held = set(body.in_hand)
-        with face_queue_transaction(db, held):
+
+        def select_batch():
             if not face_check_enabled(db):
-                return {"enabled": False, "items": []}
+                return {"enabled": False, "items": []}, [], []
             candidates = rows(db, FACE_CHECK_ELIGIBLE, {"owner": owner})
             candidates.sort(key=lambda item: face_check_rank(owner, item["face_id"]))
             try:
@@ -1739,18 +1836,61 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
             with margin_lock:
                 picks = face_check_picks(db, owner, [item for item in fresh if item["face_id"] not in urgent_ids],
                                         body.limit - len(items) - len(urgent))
+            # Rank order keeps the page blind to which arm chose a face.
+            items = sorted(items + urgent + [pick[0] for pick in picks],
+                           key=lambda item: (not prioritized(item), face_check_rank(owner, item["face_id"])))
+            for item in items:
+                item["thumbnail_url"] = f"{PREFIX}/media/thumb/{item.pop('sha256')}/256"
+            return {"enabled": True, "items": items, "eligible": len(candidates)}, urgent, picks
+
+        def save_batch(batch):
+            response, urgent, picks = batch
             for item in urgent:
                 face_check_event(db, owner, "assigned", "page", item["face_id"], item["person_id"],
                                  priority=True)
             for item, arm, scores in picks:
                 face_check_event(db, owner, "assigned", "page", item["face_id"], item["person_id"],
                                  arm=arm, scores=scores)
-            # Rank order keeps the page blind to which arm chose a face.
-            items = sorted(items + urgent + [pick[0] for pick in picks],
-                           key=lambda item: (not prioritized(item), face_check_rank(owner, item["face_id"])))
-            for item in items:
-                item["thumbnail_url"] = f"{PREFIX}/media/thumb/{item.pop('sha256')}/256"
-        return {"enabled": True, "items": items, "eligible": len(candidates)}
+            return response
+
+        if held:
+            with face_queue_transaction(db, held):
+                return save_batch(select_batch())
+        started = time.monotonic()
+        selection_s = transaction_s = 0.0
+
+        def report(response, mode, attempts):
+            LOG.info("Face check queue mode=%s attempts=%d selection_s=%.3f transaction_s=%.3f total_s=%.3f",
+                     mode, attempts, selection_s, transaction_s, time.monotonic() - started)
+            return response
+
+        # Select without the writer lock, then fence the plan on this same
+        # connection. Any intervening commit requires a new read snapshot.
+        for attempt in range(2):
+            with db:
+                db.execute("BEGIN")
+                version = db.execute("PRAGMA data_version").fetchone()[0]
+                selection_started = time.monotonic()
+                batch = select_batch()
+                selection_s += time.monotonic() - selection_started
+            transaction_started = time.monotonic()
+            with transaction(db):
+                valid = db.execute("PRAGMA data_version").fetchone()[0] == version
+                if valid:
+                    response = save_batch(batch)
+            transaction_s += time.monotonic() - transaction_started
+            if valid:
+                return report(response, "optimistic", attempt + 1)
+        # During ingest even unrelated worker commits can invalidate both plans.
+        # Fall back to the previous locked selection rather than denying review.
+        transaction_started = time.monotonic()
+        with transaction(db):
+            selection_started = time.monotonic()
+            batch = select_batch()
+            selection_s += time.monotonic() - selection_started
+            response = save_batch(batch)
+        transaction_s += time.monotonic() - transaction_started
+        return report(response, "locked", 3)
 
     def face_check_picks(db, owner, fresh, limit):
         """Mix low-margin picks (lowest margin first) with uniform picks in stable SHA-256 rank order."""
@@ -2091,14 +2231,19 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
     def split_person(body: Split, db: DB, owner: Owner):
         ids = unique_ids(body.face_ids)
         with transaction(db):
-            faces = rows(db, f"SELECT f.id FROM faces f JOIN photos p ON p.id=f.photo_id WHERE p.owner_id=? AND f.id IN ({marks(ids)})", [owner, *ids])
+            faces = rows(db, f"SELECT f.id,f.photo_id FROM faces f JOIN photos p ON p.id=f.photo_id WHERE p.owner_id=? AND f.id IN ({marks(ids)})", [owner, *ids])
             if len(faces) != len(ids):
                 raise HTTPException(404, "Face not found")
+            if body.photo_face_token and len({f["photo_id"] for f in faces}) != 1:
+                raise HTTPException(422, "Only faces from one photo can confirm other names.")
+            confirmation = confirm_photo_context(db, owner, faces[0]["photo_id"], ids, body.photo_face_token)
+            if confirmation.get("photo_context_changed"):
+                raise HTTPException(409, "Faces on this photo changed. Reopen it before splitting the selection.")
             person_id = db.execute("INSERT INTO people(owner_id,name,cover_face_id,created_at) VALUES (?,?,?,?)", (owner, body.name, ids[0], utcnow())).lastrowid
             db.executemany("INSERT INTO face_overrides VALUES (?,?) ON CONFLICT(face_id) DO UPDATE SET person_id=excluded.person_id", [(face, person_id) for face in ids])
             label_faces(db, person_id, f"SELECT id AS face_id FROM faces WHERE id IN ({marks(ids)})", ids,
                         batch_action="select_faces")
-        return {"id": person_id}
+        return {"id": person_id, **confirmation}
 
     @app.get(API + "/albums")
     def albums(db: DB, owner: Owner):

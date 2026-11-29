@@ -144,6 +144,73 @@ def test_heartbeat_waiting_on_a_writer_does_not_stall_requests(served):
         writer.close()
 
 
+def test_abandoned_vec_search_does_not_fail_the_active_search(served, monkeypatch, caplog):
+    import logging
+    import struct
+    import api.app as app_module
+
+    app, base = served[:2]
+    with connect("migrate", app.state.db_path) as db:
+        with db:
+            db.execute("BEGIN")
+            for i in range(1, 2049):
+                pid = 10000 + i
+                db.execute("INSERT INTO photos(id,owner_id,sha256,ext,bytes,ingested_at,thumbs_ready_at) "
+                           "VALUES (?,1,?,'jpg',100,'2024-05-01T00:00:00Z',?)",
+                           (pid, f"{pid:064x}", utcnow()))
+                db.execute("INSERT INTO vec_photos VALUES (?,?)",
+                           (pid, struct.pack("<768f", 1., i / 2048, *([0.] * 766))))
+            db.execute("COMMIT")
+    real_open = app_module.open_request_db
+    real_nearest = app_module.nearest_photos
+    nested_read = threading.Event()
+    outcomes = []
+
+    def open_db(request):
+        db = real_open(request)
+        if request.query_params.get("q") == "abandoned":
+            def trace(sql):
+                if "vec_photos_chunks" not in sql:
+                    return
+                nested_read.set()
+                deadline = time.monotonic() + 5
+                while not getattr(request.state, "client_gone", False):
+                    assert time.monotonic() < deadline, "client did not disconnect"
+                    time.sleep(.001)
+            db.set_trace_callback(trace)
+        return db
+
+    def nearest(*args):
+        try:
+            return real_nearest(*args)
+        except sqlite3.OperationalError as exc:
+            outcomes.append((str(exc), exc.sqlite_errorcode))
+            raise
+
+    monkeypatch.setattr(app_module, "open_request_db", open_db)
+    monkeypatch.setattr(app_module, "nearest_photos", nearest)
+    port = int(base.rsplit(":", 1)[1])
+    with caplog.at_level(logging.INFO, logger="api.app"), httpx.Client(base_url=base, timeout=30) as client:
+        completed = client.get(API + "/search?q=completed&limit=10")
+        assert completed.status_code == 200
+        expected = [photo["id"] for photo in completed.json()["items"]]
+        assert expected == list(range(10001, 10011))
+        with socket.create_connection(("127.0.0.1", port)) as raw:
+            raw.sendall(f"GET {API}/search?q=abandoned&limit=10 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode())
+            assert nested_read.wait(5)
+            active = client.get(API + "/search?q=active&limit=10")
+            assert active.status_code == 200
+            assert [photo["id"] for photo in active.json()["items"]] == expected
+        recovered = client.get(API + "/search?q=recovered&limit=10")
+        assert recovered.status_code == 200
+        assert [photo["id"] for photo in recovered.json()["items"]] == expected
+        deadline = time.monotonic() + 5
+        while "Stopped GET /photos/api/search after the client disconnected" not in caplog.text:
+            assert time.monotonic() < deadline, caplog.text
+            time.sleep(.01)
+    assert outcomes == [("chunks iter error", sqlite3.SQLITE_ERROR)]
+
+
 def test_database_routes_never_run_on_the_event_loop():
     def uses_database(dependant):
         return any(sub.call in (database, unqueued_database) or uses_database(sub) for sub in dependant.dependencies)

@@ -7,6 +7,7 @@
 **/*.pyc
 api/frontend/node_modules
 api/frontend/dist
+api/frontend/.svelte-check
 api/frontend/.browser-binaries
 api/frontend/test-results
 api/frontend/playwright-report

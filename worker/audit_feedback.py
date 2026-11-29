@@ -10,13 +10,15 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
-import uuid
 
 from contracts.feedback import DUPLICATE_CONFLICT, face_correction_rows, review_progress
 
-VERSION = "feedback-audit:7"
+VERSION = "feedback-audit:8"
 OVERLAP_SECONDS = 600
+# A 499 MB copy onto D: took 61 s on 2026-11-28; this bounds how long the live WAL stays pinned.
+SNAPSHOT_BUDGET_SECONDS = 600
 SOURCES = {
     "face_labels": ("labeled_at", None, "mutable_verified_labels_may_come_from_a_group_or_selection"),
     "face_label_rejections": ("rejected_at", None, "mutable_explicit_rejections"),
@@ -29,6 +31,7 @@ SOURCES = {
     "face_blind_events": ("created_at", "id", "blinded_comparison_separate_from_library_label_receipts"),
     "face_blind_name_applications": ("applied_at", None, "one_explicit_library_application_per_named_blind_answer"),
     "face_batch_label_events": ("labeled_at", "id", "affected_faces_of_a_batch_action_not_individual_answers"),
+    "photo_face_confirmations": (None, None, "contextual_face_evidence_from_photo_edits_including_superseded_states"),
     "group_replay_answers": ("reviewed_at", "review_id", "validated_group_answer_not_an_impression_or_individual_truth"),
     "junk_decision_log": ("decided_at", "id", "explicit_decisions"),
     "photo_label_reviews": ("reviewed_at", "id", "explicit_reviews"),
@@ -52,11 +55,15 @@ def readonly(path):
 def snapshot(source, target):
     started = time.monotonic()
     with closing(readonly(source)) as incoming:
+        # One read transaction for the whole copy. Without it every backup step sees
+        # the latest live commit and restarts from page 1, so a slow copy never finishes.
+        incoming.execute("BEGIN")
+        incoming.execute("SELECT count(*) FROM sqlite_master").fetchone()
         outgoing = sqlite3.connect(target)
         try:
             def progress(status, remaining, total):
-                if time.monotonic() - started > 60:
-                    raise TimeoutError("Snapshot exceeded 60-second budget")
+                if time.monotonic() - started > SNAPSHOT_BUDGET_SECONDS:
+                    raise TimeoutError(f"Snapshot exceeded {SNAPSHOT_BUDGET_SECONDS}-second budget")
             incoming.backup(outgoing, pages=256, progress=progress)
         finally:
             outgoing.close()
@@ -175,6 +182,8 @@ def scorecard(db):
             JOIN v_face_person fp ON fp.face_id=l.face_id AND fp.person_id IS l.person_id
             WHERE l.verified=1""",
         "verified_unknown_labels": "SELECT count(*) FROM face_labels WHERE verified=1 AND person_id IS NULL",
+        "photo_context_confirmations": """SELECT superseded_at IS NULL AS current,person_id IS NULL AS unknown_face,
+            count(DISTINCT edit_key),count(*) FROM photo_face_confirmations GROUP BY 1,2 ORDER BY 1,2""",
         "face_corrections_by_source": """SELECT source,count(*) FROM face_correction_events GROUP BY source""",
         "face_batch_label_writes": """SELECT b.action,count(DISTINCT b.batch_key),count(*),count(DISTINCT b.face_id),
             count(DISTINCT CASE WHEN u.undone=1 THEN b.batch_key END)
@@ -450,6 +459,41 @@ def write_json(path, value):
     os.replace(temporary, path)
 
 
+def approved_run():
+    """Consume only the writable D: directory bound by the Windows ACL-checking launcher."""
+    folder, receipt = Path("/audit-run"), Path("/run/photohost-audit-proof")
+    mounts = [line.split() for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+    if not any(row[4] == str(receipt) and "ro" in row[5].split(",") and row[row.index("-") + 1] == "tmpfs"
+               for row in mounts):
+        raise RuntimeError("Run the Windows feedback audit launcher; its private host approval is missing")
+    proof = receipt.lstat()
+    if not stat.S_ISREG(proof.st_mode) or proof.st_uid != 0 or proof.st_mode & 0o077 or proof.st_size > 256:
+        raise RuntimeError("Missing protected, read-only host audit approval")
+    return match_run(folder, receipt.read_text("ascii"), mounts)
+
+
+def match_run(folder, approval, mounts):
+    match = re.fullmatch(r"(\d{8}T\d{6}-[0-9a-f]{8}) (\d+):(\d+) ([0-9a-f]{32})\n", approval)
+    if not match:
+        raise RuntimeError("Invalid host audit approval")
+    run_id, dev, ino, nonce = match.groups()
+    mount_root = f"/PhotoHost/work/recognition-improvement/{run_id}"
+    if not any(row[3:5] == [mount_root, str(folder)] and "rw" in row[5].split(",")
+               and row[row.index("-") + 1:row.index("-") + 3] == ["9p", r"D:\134"]
+               for row in mounts):
+        raise RuntimeError("Audit output is not the approved D: bind mount")
+    directory = folder.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or (directory.st_dev, directory.st_ino) != (int(dev), int(ino)):
+        raise RuntimeError("Audit output directory changed after its Windows access check")
+    marker = folder / ".audit-bind"
+    if set(folder.iterdir()) != {marker}:
+        raise RuntimeError("Audit output directory is not fresh")
+    probe = marker.lstat()
+    if not stat.S_ISREG(probe.st_mode) or probe.st_nlink != 1 or probe.st_size != 32 or marker.read_text("ascii") != nonce:
+        raise RuntimeError("Audit output does not match the private Windows directory")
+    return run_id, folder
+
+
 def run(source, private_root, code_version, deployed_version, context=None):
     if os.name != "posix":
         raise RuntimeError("Run feedback audits inside the dedicated photohost Linux distro")
@@ -468,9 +512,7 @@ def run(source, private_root, code_version, deployed_version, context=None):
         started = time.monotonic()
         cpu_started = time.process_time()
         now = datetime.now(timezone.utc).isoformat()
-        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-        folder = private_root / run_id
-        folder.mkdir(mode=0o700)
+        run_id, folder = approved_run()
         # Persist intent before accessing production data. An incomplete directory
         # remains visible on failure rather than pretending the audit completed.
         write_json(folder / "intent.json", {
@@ -527,12 +569,16 @@ def main(argv=None):
     parser.add_argument("--code-version")
     parser.add_argument("--deployed-version")
     parser.add_argument("--context", type=Path, help="Private JSON: prior holdout use, pending branches and gates")
+    parser.add_argument("--check-storage", action="store_true", help="Check the host-approved output mount; do not audit")
     parser.add_argument("--record-outcome", metavar="RUN_ID",
                         help="Record what this daily run did about the audit's required action")
     parser.add_argument("--status", choices=sorted(OUTCOME_STATUSES))
     parser.add_argument("--summary", default="")
     parser.add_argument("--next-action", default="")
     args = parser.parse_args(argv)
+    if args.check_storage:
+        approved_run()
+        return
     if args.record_outcome:
         if not args.status:
             parser.error("--record-outcome requires --status, --summary and --next-action")
