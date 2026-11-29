@@ -125,13 +125,19 @@ gates or invent measurements.
 
 1. Make narrow fixes with focused regression tests and directly related docs,
    following existing patterns. Fix real bounded problems rather than only
-   recommending; a code change is not proof of improvement.
+   recommending; a code change is not proof of improvement. For substantial
+   or risky changes, use AGENTS.md's bounded independent domain review. Route
+   findings to the integration owner; no standing reviewer or routine ACK.
 2. Commit with the Copilot co-author trailer, merge latest `main`, and run
    `.\deploy\Test-PhotoHostTree.ps1` on the committed tree. Run the
    `mobile-experience-review` skill first for user-facing UI.
 3. Hand off per AGENTS.md "Who deploys": commit, gate tree hash, risk, rollback
    and post-deploy check, plus the before/after evidence the coordinator cannot
-   get from the branch. Hold them in the candidate's release record
+   get from the branch. Follow AGENTS.md's **Pre-handoff evidence** checklist:
+   private D: evidence, isolated LF-stable fixtures, backend outcomes alongside
+   UI assertions, relevant lifecycle/recovery and cache-key checks; identify
+   gaps rather than treating a gate as live qualification. Hold these in the
+   candidate's release record
    (`Invoke-PhotoHostRelease.ps1`, AGENTS.md "Release records and routing") and
    send main the one-line `notify to=main` message only when it answers
    `prepared` with `send_permitted:true`; a repeat is never sent again. A
@@ -139,7 +145,9 @@ gates or invent measurements.
    the session that owns the code, not to main; a read-only reviewer does the
    same. Main gets only deploy-ready work, unresolved ownership, risks and
    decisions: no routine acknowledgements, and one integration owner hands off
-   cross-component work.
+   cross-component work. Send as soon as ready; owners never hold work to fill
+   a batch. Only main can collect compatible ready items while already busy,
+   using the original 20-minute cutoff and per-item checks in AGENTS.md.
    If no coordinator is known, ask the user who deploys.
    Never deploy from a worktree, copy into the live app, force sync, or replace
    live model weights.
@@ -205,7 +213,8 @@ the router's plain-language reply in the record's `reply` field and keep
 technical evidence in the record. Record the receipt with `notify-receipt`;
 never resend an uncertain delivery. Mobile
 review and job health report
-findings, no-findings, needs-owner or blocked and route confirmed fixes to main.
+findings, no-findings, needs-owner or blocked and route confirmed findings
+directly to the known owner; main gets unresolved ownership, risks or decisions.
 An audit result does not complete a requested fix. Incident triage receives no
 suggestion assignments. Main supplies deployment confirmation; the router
 separately distinguishes deployed commit ancestry from verified behavior.

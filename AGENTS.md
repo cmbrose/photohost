@@ -51,6 +51,26 @@ depends on, update its exclusions in `deploy/PhotoHostVerify.ps1`; a new path
 counts as an input unless it is listed there. `-CheckOnly` reports recorded
 passes without running anything.
 
+**Pre-handoff evidence.** Put the following in the candidate's existing
+`evidence` target, not in another message or a public artifact:
+
+- Name the tested SHA/tree, command, fixture and expected versus observed
+  outcome. Link the private logs on the reserved D: work volume. Distinguish
+  suites actually run, cache hits, skips and out-of-gate native harnesses.
+  Use the existing offline runner and a fresh isolated fixture with external
+  sends disabled. Write LF explicitly for shell, JSONL and cross-platform
+  test input; run the exported commit, not an edited working copy.
+- Prove the changed boundary: defaults and opt-outs, normal transition, last
+  effect, failure/partial completion and recovery as applicable. For a UI
+  action check the API response, server errors and resulting state alongside
+  the browser assertion; a visible success message alone is not a pass.
+  If a runner/fixture/import changed, check the suite input key changes for
+  the affected suite and unrelated inputs still hit cache where intended.
+- State what was **not** exercised and name the next actor and observation.
+  `observe kind=candidate` is isolated evidence. Only main records live
+  ancestry and a deployed check of actual behavior; `kind=natural` needs
+  the real trigger and its outcome. An unobserved natural case stays pending.
+
 ## Release records and routing
 
 Each immutable candidate commit has one private release record, outside Git in
@@ -140,6 +160,64 @@ shared records.
   Notes are append-only; correct by reference to the earlier note. Keep traffic,
   repeat gates, ready-to-live and escaped defects distinct. Only main writes it.
 
+## Trial: independent review and collecting ready releases
+
+For a substantial or risky change, the integration owner requests **one
+bounded, independent domain review** early enough to change the design.
+Name the exact base/candidate, the question (for example privilege crossing,
+storage identity, schema overlap or a queue exit), the evidence to inspect
+and a stopping point/time budget. If the review cannot settle the question
+in that budget, name the remaining risk and who decides it. Use a reviewer with the relevant domain, not
+the implementer and not a new standing agent. The reviewer returns concrete
+findings or no finding **within that scope**, plus unverified cases, directly
+to the owner. Link the review, disposition of each material finding and
+revision-specific follow-up in the candidate evidence. Main uses that result
+instead of repeating the same investigation; it still decides unresolved
+risks, readiness and deployment. This is not a second signature, a review
+queue for every change, or approval carried to a replacement SHA.
+
+**Main's decision at a ready handoff:** if the pipeline is idle, take the
+ready release now. Urgent work bypasses collection, not safety checks.
+Maintenance, schema, storage, high-risk or incompatible changes travel
+separately. When main is already busy and multiple nonurgent items could
+share a normal cutover, it may collect compatible **gated** candidates. Use
+the release record's risk, contracts, overlap, rollback and post-checks to
+decide compatibility, never a filename or an automatic deploy rule.
+
+On opening a collection, append one decision to the coordinator logbook:
+why busy, the first eligible candidate's full SHA, its first `ready_at` and
+the UTC cutoff **20 minutes after that first readiness**. The first handoff
+doesn't start a timer in another session. To recover the same cutoff on resume
+or after another handoff, read the logbook and use its original `$anchorSha`:
+
+```powershell
+$rows = & .\deploy\Invoke-PhotoHostRelease.ps1 list -Role main -Actor main | ConvertFrom-Json -DateKind String
+if (-not $rows.ok -or $rows.unreadable.Count) { throw 'Resolve unreadable release records first.' }
+$anchor = @($rows.records | Where-Object { $_.commit -ceq $anchorSha })
+if ($anchor.Count -ne 1 -or -not $anchor[0].ready_at) { throw 'No exact first-ready anchor.' }
+$cutoff = [DateTimeOffset]::Parse($anchor[0].ready_at).ToUniversalTime().AddMinutes(20)
+```
+
+New arrivals, supersession, restarts or repeat notices **never move the
+cutoff**. If the pipeline frees up early, close collection and proceed; do
+not wait out the clock. At the cutoff, freeze membership: only eligible SHAs
+ready *before* it belong. If main is still busy, the release may occur later,
+but later arrivals go to another release. If nothing eligible remains, close
+the collection empty. Record the cutoff, actual close, included/excluded
+SHAs, reason and actual serving time separately. No background poller.
+
+For a combined release, main checks each record, accepts each exact candidate
+and preserves its individual commit. Before cutover, verify a clean committed
+`main`, the deployed predecessor **and every accepted SHA** as ancestors of
+that HEAD (`git merge-base --is-ancestor <sha> HEAD`, exit 0 for each). Main
+alone gates the final combined tree; individual green gates are not the
+combined gate. Separate incompatible items or return substantive conflicts to
+the integration owner; never silently change a reviewed candidate. Confirm
+deployment for **each** item, run its named post-check, record its evidence
+and send its permitted notifications. Retain each rollback plan; a failed
+check is not authority to undo unrelated items. Never infer one item's
+behavior from another's result.
+
 ## Cooperative app maintenance windows
 
 After main commissions the window store, **before invoking WSL, Docker, the
@@ -169,8 +247,10 @@ maintenance is supported, not stopping or compacting the distro.
 
 ## How to deploy (main checkout only)
 
-After verifying a change on `main`, deploy it right away, without waiting for a
-separate request. This includes documentation and configuration changes.
+After verifying a change on `main`, deploy it without waiting for a separate
+request. This includes documentation and configuration changes. Do not delay
+an idle pipeline; the bounded busy-period collection above happens before the
+combined tree is gated, never after it.
 
 1. Read `/srv/photohost/deployed-commit` (`wsl -d photohost -u root --exec cat
    /srv/photohost/deployed-commit`). `HEAD` must contain that commit.
