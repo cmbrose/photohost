@@ -280,7 +280,11 @@ photos remain selectable; `/places` still lists only active photos by default.
 Triage is grouped by reason and near-duplicate group, with suggested keepers,
 bulk decisions, and group decisions. Duplicate groups with no detected faces come
 first because owners almost always junk their non-keepers. Open a photo to use left/right navigation,
-`K` to keep, `J` to junk, and Escape to close. Within a duplicate group,
+`K` to keep, `J` to junk, and Escape to close. In Photo details, **Junk**
+confirms the saved decision with a toast and opens the next photo in the same
+results or duplicate group. At the end it shows the nearest earlier non-junk
+photo if one remains; otherwise it returns to the list. A failed save stays on
+the current photo. Within a duplicate group,
 left/right navigation includes every undecided group member, including an unflagged
 suggested keeper. Previously kept or junked members are available separately for
 comparison; group actions never change or re-record those decisions. If a batch looks sideways,

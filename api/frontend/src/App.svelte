@@ -55,6 +55,7 @@
   let refreshingView = false;
   let error = '';
   let toast = '';
+  let toastTimer;
   let query = '';
   let submittedQuery = '';
   let searchInput;
@@ -68,7 +69,11 @@
   let selected = new Set();
   let selectionAlbum = '';
   let detail = null;
-  let lightboxGroup = null;
+  let lightboxGroupId = null;
+  let viewerNode;
+  let viewerVersion = 0;
+  let savingDetail = false;
+  const junkNotice = 'Moved to junk. Local originals are retained for the grace period.';
   let showMetadata = true;
   let lightboxError = '';
   let settings = {};
@@ -347,8 +352,9 @@
     }
   }
   function notify(message) {
+    clearTimeout(toastTimer);
     toast = message;
-    setTimeout(() => { if (toast === message) toast = ''; }, 4000);
+    toastTimer = setTimeout(() => { toast = ''; }, 4000);
   }
   function params(values) {
     return new URLSearchParams(Object.entries(values)
@@ -476,7 +482,9 @@
     const routeKey = JSON.stringify(route);
     const refreshing = activeRoute === routeKey;
     activeRoute = routeKey;
-    const photoLimit = refreshing ? Math.max(150, photos.length) : 150;
+    const keepViewer = refreshing && historyMode === 'refresh-detail';
+    const atLoadedEnd = keepViewer && photos.length < total && photos.at(-1)?.id === detail?.id;
+    const photoLimit = refreshing ? Math.max(150, photos.length + (atLoadedEnd ? 1 : 0)) : 150;
     const state = { ...history.state, photoHostRoute: route };
     const url = `${location.pathname}${location.search}${routeHash(route)}`;
     if (!pushing) {
@@ -498,7 +506,7 @@
     peopleRequest++;
     filter = nextFilter;
     placeRegion = next === 'places' ? nextPlaceRegion : null;
-    closeLightbox();
+    if (!keepViewer) closeLightbox();
     dialog = null;
     closeMobileNav();
     selected = new Set();
@@ -630,30 +638,75 @@
     } catch (e) { if (version === pageVersion) error = e.message; }
     finally { if (version === pageVersion) loading = false; }
   }
-  async function open(photo, group = null) {
-    await perform(async () => {
-      detail = await api(`/photos/${photo.id}`);
-      lightboxGroup = group;
-      lightboxError = ''; splitFaces = new Set();
-    });
+  async function showPhoto(id, groupId, version) {
+    const next = await api(`/photos/${id}`);
+    if (version !== viewerVersion) return;
+    detail = next;
+    lightboxGroupId = groupId;
+    lightboxError = ''; splitFaces = new Set();
   }
-  function closeLightbox() { detail = null; lightboxGroup = null; lightboxError = ''; }
+  function open(photo, groupId = null) {
+    const version = ++viewerVersion;
+    return perform(() => showPhoto(photo.id, groupId, version));
+  }
+  function closeLightbox() {
+    viewerVersion++;
+    detail = null; lightboxGroupId = null; lightboxError = '';
+  }
+  function viewerPhotos() {
+    if (lightboxGroupId !== null) return (groups[lightboxGroupId] || []).filter(p => !p.decision);
+    return page === 'triage' ? photos.filter(p => p.group_id == null) : photos;
+  }
   function peopleChanged(photoId) {
     return ({ faces, tagged, photoFaceToken }) => {
       if (detail?.id === photoId) detail = { ...detail, faces, people: tagged, photo_face_token: photoFaceToken };
     };
   }
   async function step(direction) {
-    const items = lightboxGroup || photos;
+    if (savingDetail) return;
+    const items = viewerPhotos();
     const at = items.findIndex(p => p.id === detail.id);
-    if (at >= 0 && items[at + direction]) await open(items[at + direction], lightboxGroup);
+    if (at >= 0 && items[at + direction]) await open(items[at + direction], lightboxGroupId);
+  }
+  async function decideDetail(decision) {
+    if (savingDetail || !detail) return;
+    savingDetail = true;
+    const id = detail.id, route = pageVersion, viewer = ++viewerVersion;
+    try {
+      if (decision !== 'junk') { await decide([id], decision); return; }
+      const before = viewerPhotos(), at = before.findIndex(p => p.id === id);
+      await perform(async () => {
+        await api('/decisions', { method: 'POST', body: { photo_ids: [id], decision } });
+        try {
+          if (route !== pageVersion) return;
+          await navigate(page, filter, placeRegion, 'refresh-detail');
+          if (viewer !== viewerVersion) return;
+          if (error || at < 0) { closeLightbox(); return; }
+          const remaining = new Map(viewerPhotos().filter(p => p.id !== id).map(p => [p.id, p]));
+          // Prefer the original successor, then a newly loaded result at the page boundary.
+          const seen = new Set(before.map(p => p.id));
+          const next = before.slice(at + 1).find(p => remaining.has(p.id))
+            ?? [...remaining.values()].find(p => !seen.has(p.id))
+            ?? before.slice(0, at).reverse().find(p => remaining.has(p.id) && remaining.get(p.id).decision !== 'junk');
+          if (next) await showPhoto(next.id, lightboxGroupId, viewer);
+          else closeLightbox();
+        } catch (e) {
+          if (viewer === viewerVersion) { closeLightbox(); throw e; }
+        } finally {
+          notify(junkNotice);
+        }
+      });
+    } finally {
+      savingDetail = false;
+      if (detail && document.activeElement === document.body) viewerNode?.focus({ preventScroll: true });
+    }
   }
   async function decide(ids, decision) {
     await perform(async () => {
       await api('/decisions', { method: 'POST', body: { photo_ids: ids, decision } });
       closeLightbox();
       await navigate(page, filter);
-    }, decision === 'keep' ? 'Marked as kept' : decision === 'junk' ? 'Moved to junk. Local originals are retained for the grace period.' : 'Decision cleared');
+    }, decision === 'keep' ? 'Marked as kept' : decision === 'junk' ? junkNotice : 'Decision cleared');
   }
   async function restore(photo) {
     await perform(async () => {
@@ -864,8 +917,8 @@
     if (detail) {
       if (event.key === 'ArrowRight') step(1);
       if (event.key === 'ArrowLeft') step(-1);
-      if (event.key.toLowerCase() === 'k') decide([detail.id], 'keep');
-      if (event.key.toLowerCase() === 'j') decide([detail.id], 'junk');
+      if (event.key.toLowerCase() === 'k') decideDetail('keep');
+      if (event.key.toLowerCase() === 'j' && !event.repeat) decideDetail('junk');
     } else if (page === 'triage' && selected.size) {
       if (event.key.toLowerCase() === 'k') decide([...selected], 'keep');
       if (event.key.toLowerCase() === 'j') decide([...selected], 'junk');
@@ -934,6 +987,7 @@
     return () => {
       clearInterval(refreshTimer);
       clearInterval(additionalTimer);
+      clearTimeout(toastTimer);
       additionalLookup?.abort();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('popstate', onPopState);
@@ -1158,7 +1212,7 @@
               <button class="button small" disabled={groupSaving || !chosen.length} on:click={() => groupDecision(id, 'keep_selected', chosen.map(p => p.id))}>Keep selected, junk rest</button>
               <button class="button small danger" disabled={groupSaving} on:click={() => groupDecision(id, 'junk_all')}>{previous.length ? 'Junk remaining' : 'Junk all'}</button>
             </div></div>
-            <div class="review-grid">{#each pending as photo (photo.id)}<article class:review-selected={selected.has(photo.id)}><button class="review-image" data-turn={triageTurn} on:click={() => open(photo, pending)}><img use:mediaImage={photo.preview_url} alt={`Similar photo ${photo.id}`} loading="lazy"/></button><label><input type="checkbox" aria-label={`Keep photo ${photo.id}`} checked={selected.has(photo.id)} on:change={() => select(photo.id)}/><span>{photo.suggested_keeper ? 'Suggested keeper' : 'Select to keep'}</span></label><small>{photo.width || '?'} × {photo.height || '?'} · {photo.taken_at_local || photo.sort_at || 'Capture time unknown'}</small></article>{/each}</div>
+            <div class="review-grid">{#each pending as photo (photo.id)}<article class:review-selected={selected.has(photo.id)}><button class="review-image" data-turn={triageTurn} on:click={() => open(photo, id)}><img use:mediaImage={photo.preview_url} alt={`Similar photo ${photo.id}`} loading="lazy"/></button><label><input type="checkbox" aria-label={`Keep photo ${photo.id}`} checked={selected.has(photo.id)} on:change={() => select(photo.id)}/><span>{photo.suggested_keeper ? 'Suggested keeper' : 'Select to keep'}</span></label><small>{photo.width || '?'} × {photo.height || '?'} · {photo.taken_at_local || photo.sort_at || 'Capture time unknown'}</small></article>{/each}</div>
             {#if previous.length}
               <details><summary>Compare with already decided photos ({previous.length})</summary>
                 <div class="review-grid">{#each previous as photo (photo.id)}<article><div class="review-image" data-turn={triageTurn}><img use:mediaImage={photo.preview_url} alt={`Previously ${photo.decision === 'keep' ? 'kept' : 'junked'} photo ${photo.id}`} loading="lazy"/></div><small>{photo.decision === 'keep' ? 'Previously kept' : 'Previously junked'}</small></article>{/each}</div>
@@ -1217,16 +1271,16 @@
 </div>
 
 {#if detail}
-  <div class="lightbox" role="dialog" aria-modal="true" aria-label="Photograph viewer" tabindex="-1" inert={outageVisible} use:focusModal>
+  <div class="lightbox" bind:this={viewerNode} role="dialog" aria-modal="true" aria-label="Photograph viewer" tabindex="-1" inert={outageVisible} use:focusModal>
     {#if error}<div class="error-banner" role="alert">{error}</div>{/if}
-    <div class="lightbox-toolbar"><button class="icon-button" aria-label="Close photograph" on:click={closeLightbox}><Icon name="close"/></button><span>{date(detail.sort_at)}</span><div class="toolbar-spacer"></div>{#if page === 'triage'}<TriageRotation bind:turn={triageTurn}/>{/if}<button class="button dark" on:click={() => decide([detail.id], 'keep')}><Icon name="check" size={16}/>Keep</button><button class="button dark" on:click={() => decide([detail.id], 'junk')}><Icon name="trash" size={16}/>Junk</button><button class="icon-button" aria-label="Toggle photo information" on:click={() => showMetadata = !showMetadata}><Icon name="info"/></button></div>
-    <div class="lightbox-body"><div class="lightbox-image"><button class="previous icon-button" aria-label="Previous photograph" on:click={() => step(-1)}><Icon name="back"/></button>
-      {#if page === 'triage' && triageTurn !== 'none'}
+    <div class="lightbox-toolbar"><button class="icon-button" aria-label="Close photograph" on:click={closeLightbox}><Icon name="close"/></button><span>{date(detail.sort_at)}</span><div class="toolbar-spacer"></div>{#if page === 'triage'}<TriageRotation bind:turn={triageTurn}/>{/if}<button class="button dark" disabled={savingDetail} on:click={() => decideDetail('keep')}><Icon name="check" size={16}/>Keep</button><button class="button dark" disabled={savingDetail} on:click={() => decideDetail('junk')}><Icon name="trash" size={16}/>Junk</button><button class="icon-button" aria-label="Toggle photo information" on:click={() => showMetadata = !showMetadata}><Icon name="info"/></button></div>
+    <div class="lightbox-body"><div class="lightbox-image"><button class="previous icon-button" aria-label="Previous photograph" disabled={savingDetail} on:click={() => step(-1)}><Icon name="back"/></button>
+      {#key detail.id}{#if page === 'triage' && triageTurn !== 'none'}
         <div class="turned-preview" data-turn={triageTurn}><img use:mediaImage={detail.preview_url} alt={`Photo taken ${date(detail.sort_at)}`}/></div>
       {:else}
         <img use:mediaImage={detail.preview_url} alt={`Photo taken ${date(detail.sort_at)}`}/>
-      {/if}
-      <button class="next icon-button" aria-label="Next photograph" on:click={() => step(1)}><Icon name="chevron"/></button>{#if detail.original_state !== 'present'}<div class="original-banner">Original {detail.original_state}. Preview retained.{#if detail.original_state === 'purged'}<button on:click={() => restore(detail)}>Restore original</button>{/if}</div>{/if}</div>
+      {/if}{/key}
+      <button class="next icon-button" aria-label="Next photograph" disabled={savingDetail} on:click={() => step(1)}><Icon name="chevron"/></button>{#if detail.original_state !== 'present'}<div class="original-banner">Original {detail.original_state}. Preview retained.{#if detail.original_state === 'purged'}<button on:click={() => restore(detail)}>Restore original</button>{/if}</div>{/if}</div>
       {#if showMetadata}<div class="metadata"><h2>Photo details</h2><dl><dt>Taken</dt><dd>{date(detail.taken_at_local || detail.sort_at)}<small>{detail.taken_at_source ? `From ${detail.taken_at_source}` : 'Import date; capture date unknown'}</small></dd><dt>Camera</dt><dd>{[detail.camera_make, detail.camera_model].filter(Boolean).join(' ') || 'Not recorded'}</dd><dt>Image</dt><dd>{detail.width || '?'} × {detail.height || '?'} · {detail.ext.toUpperCase()} · {formatBytes(detail.bytes)}</dd><dt>Location</dt><dd>{[detail.city, detail.region, detail.country].filter(Boolean).join(', ') || 'Not recorded'}{#if detail.lat != null}<small>{detail.lat.toFixed(5)}, {detail.lon?.toFixed(5)}</small>{/if}{#if detail.city || detail.region || detail.country}<small>Location data: <a href="https://www.geonames.org/" target="_blank" rel="noreferrer">GeoNames</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a> (derived)</small>{/if}</dd><dt>Original</dt><dd>{detail.original_state}{#if detail.original_state === 'present'}<a href={detail.original_url} target="_blank" rel="noreferrer">Open original ↗</a>{/if}</dd></dl>
         {#if detail.source_items.length}<h3>In OneDrive</h3>{#each detail.source_items as item}<p class="source-path">{item.path}{item.remote_deleted ? ' (removed remotely)' : ''}</p>{/each}{/if}
         <h3>People in this photo</h3>
@@ -1234,7 +1288,7 @@
           {#if detail.faces.length}<details><summary>Split into a new person</summary><p class="muted small-copy">Select faces to split them into a new person.</p>{#each detail.faces as face}<label class="face-row"><input type="checkbox" checked={splitFaces.has(face.id)} on:change={() => { splitFaces = new Set(splitFaces); splitFaces.has(face.id) ? splitFaces.delete(face.id) : splitFaces.add(face.id); }}/><img use:mediaImage={`/photos/media/face/${face.id}`} alt="" loading="lazy"/><span>{face.name || 'Unknown'}</span></label>{/each}<button class="button small" disabled={!splitFaces.size} on:click={() => showDialog('split')}>          Split selected into new person</button></details>{/if}
         {#key detail.id}<PhotoCategories request={api} photo={detail} onbrowse={label => { closeLightbox(); navigate('categories', { label_id: label.id, _title: label.name }); }}/>{/key}
         <h3>Albums</h3><div class="tags">{#each detail.albums as album}<span>{album.name}</span>{/each}</div><div class="album-picker"><select aria-label="Album for this photograph" bind:value={albumTarget}><option value="">Choose album…</option>{#each albums as album}<option value={album.id}>{album.name}</option>{/each}</select><button class="button small" disabled={!albumTarget} on:click={() => addToAlbum([detail.id], albumTarget)}>Add</button></div>
-        {#if detail.decision}<p class="muted">Your decision: {detail.decision} <button class="text-button" on:click={() => decide([detail.id], 'cleared')}>Clear</button></p>{/if}
+        {#if detail.decision}<p class="muted">Your decision: {detail.decision} <button class="text-button" disabled={savingDetail} on:click={() => decideDetail('cleared')}>Clear</button></p>{/if}
         {#if lightboxError}<p class="danger">{lightboxError}</p>{/if}
       </div>{/if}
     </div>

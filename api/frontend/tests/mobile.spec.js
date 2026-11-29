@@ -145,6 +145,146 @@ async function touchTarget(locator) {
   expect(box.height).toBeGreaterThanOrEqual(44);
 }
 
+test('Junk in Photo details advances through the same album and only confirms saved decisions', async ({ page, request }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 740 });
+  const ids = [117, 115, 116];
+  const getPhoto = async id => (await request.get(`/photos/api/photos/${id}`)).json();
+  const album = await (await request.post('/photos/api/albums', { data: { name: 'Detail junk fixture' } })).json();
+  try {
+    expect((await request.post(`/photos/api/albums/${album.id}/photos`, { data: { photo_ids: ids } })).ok()).toBe(true);
+    // The fixture renders a distinct thumbnail for each photo but only one full-size preview.
+    await page.route('**/media/thumb/*/1600', route => route.continue({ url: route.request().url().replace(/1600$/, '256') }));
+    await page.goto(`/photos/#library?album_id=${album.id}&sort=album`);
+    await page.getByAltText('Photo 115', { exact: true }).tap();
+    const viewer = page.getByRole('dialog', { name: 'Photograph viewer' });
+    const junk = viewer.getByRole('button', { name: 'Junk', exact: true });
+    const image = viewer.locator('.lightbox-image img');
+    const toast = page.locator('.toast');
+    await expect(image).toHaveAttribute('src', (await getPhoto(115)).preview_url);
+    await expect(image).toBeInViewport({ ratio: 1 });
+    await expect(junk).toBeInViewport({ ratio: 1 });
+    await touchTarget(junk);
+    await page.route('**/api/decisions', route => route.fulfill({ status: 409, json: { detail: 'Decision not saved' } }), { times: 1 });
+    await junk.tap();
+    await expect(viewer.getByRole('alert')).toHaveText('Decision not saved');
+    await expect(image).toHaveAttribute('src', (await getPhoto(115)).preview_url);
+    await expect(toast).toHaveCount(0);
+    expect((await getPhoto(115)).decision).toBeNull();
+
+    const writes = [];
+    page.on('request', req => { if (req.url().endsWith('/api/decisions')) writes.push(req.postDataJSON()); });
+    for (const [id, next] of [[115, 116], [116, 117], [117, null]]) {
+      const saved = page.waitForResponse(r => r.url().endsWith('/api/decisions'));
+      if (id === 116) await page.keyboard.press('j');
+      else await junk.tap();
+      const response = await saved;
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toEqual({ updated: 1 });
+      expect((await getPhoto(id)).visibility).toBe('junk_user');
+      if (next !== null) {
+        await expect(image).toHaveAttribute('src', (await getPhoto(next)).preview_url);
+        expect((await getPhoto(next)).decision).toBeNull();
+        await expect(image).toBeInViewport({ ratio: 1 });
+        await expect(junk).toBeInViewport({ ratio: 1 });
+      } else {
+        await expect(viewer).toHaveCount(0);
+        await expect(page.getByRole('heading', { name: 'No photos in this album' })).toBeVisible();
+      }
+      await expect(toast).toContainText('Moved to junk');
+      await expect(toast).toBeInViewport({ ratio: 1 });
+      if (id === 115) {
+        await fitsPhone(page, '.lightbox-toolbar');
+        await page.screenshot({ path: testInfo.outputPath('detail-junk-next-390.png') });
+      }
+    }
+    expect(writes).toEqual([115, 116, 117].map(id => ({ photo_ids: [id], decision: 'junk' })));
+    await expect(page).toHaveURL(new RegExp(`album_id=${album.id}.*sort=album`));
+  } finally {
+    await request.post('/photos/api/decisions', { data: { photo_ids: ids, decision: 'cleared' } });
+    await request.delete(`/photos/api/albums/${album.id}`);
+  }
+});
+
+test('detail Junk stays in the pending duplicate group and a delayed advance cannot reopen a closed viewer', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 740 });
+  const [outside, first, second, third] = await Promise.all([10, 11, 12, 13].map(async id =>
+    (await page.request.get(`/photos/api/photos/${id}`)).json()));
+  const saved = [];
+  await page.route('**/api/triage', route => {
+    const members = [first, second, third].map(p => ({ ...p, decision: saved.includes(p.id) ? 'junk' : null }));
+    return route.fulfill({ json: { items: [outside, { ...third, group_id: 7 }], groups: { 7: members }, total: 2 } });
+  });
+  await page.route('**/api/decisions', route => {
+    saved.push(...route.request().postDataJSON().photo_ids);
+    return route.fulfill({ json: { updated: 1 } });
+  });
+  await page.goto('/photos/#triage');
+  await page.getByAltText(`Similar photo ${first.id}`, { exact: true }).tap();
+  const viewer = page.getByRole('dialog', { name: 'Photograph viewer' });
+  const junk = viewer.getByRole('button', { name: 'Junk', exact: true });
+  await junk.tap();
+  await expect(viewer.locator('.lightbox-image img')).toHaveAttribute('src', second.preview_url);
+  await viewer.getByRole('button', { name: 'Previous photograph' }).tap();
+  await expect(viewer.locator('.lightbox-image img')).toHaveAttribute('src', second.preview_url);
+  await expect(page.locator('.toast')).toHaveCount(0, { timeout: 8000 });
+  let release;
+  const paused = new Promise(resolve => { release = resolve; });
+  await page.route(`**/api/photos/${third.id}`, async route => { await paused; await route.continue(); });
+  const advance = page.waitForRequest(r => r.url().endsWith(`/api/photos/${third.id}`));
+  await junk.tap();
+  await advance;
+  await expect(junk).toBeDisabled();
+  await page.keyboard.press('j');
+  await viewer.getByRole('button', { name: 'Close photograph' }).tap();
+  release();
+  await expect(page.locator('.toast')).toContainText('Moved to junk');
+  await expect(page.getByRole('button', { name: `Similar photo ${third.id}` })).toBeVisible();
+  await expect(page.getByAltText(`Similar photo ${second.id}`, { exact: true })).toHaveCount(0);
+  await expect(viewer).toHaveCount(0);
+  expect(saved).toEqual([first.id, second.id]);
+});
+
+test('detail Junk can cross the loaded page even when junk photos stay in the results', async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 740 });
+  const query = 'visibility=all&sort=added_asc';
+  const { items } = await (await request.get(`/photos/api/photos?${query}&limit=152`)).json();
+  const [last, next, after] = items.slice(149);
+  const lists = [];
+  page.on('request', req => { if (req.url().includes('/api/photos?')) lists.push(new URL(req.url()).searchParams); });
+  try {
+    await page.goto(`/photos/#library?${query}`);
+    const grid = page.locator('.gallery-viewport');
+    await grid.evaluate(node => { node.scrollTop = node.scrollHeight - node.clientHeight - 1300; });
+    await expect(grid.getByAltText(`Photo ${items[0].id}`, { exact: true })).toHaveCount(0);
+    const nearEnd = grid.locator('.photo-open').first();
+    const startPhoto = await nearEnd.locator('img').getAttribute('alt');
+    const start = items.findIndex(p => `Photo ${p.id}` === startPhoto);
+    expect(start).toBeGreaterThan(0);
+    await nearEnd.tap();
+    const viewer = page.getByRole('dialog', { name: 'Photograph viewer' });
+    const image = viewer.locator('.lightbox-image img');
+    await expect(image).toHaveAttribute('src', items[start].preview_url);
+    for (const p of items.slice(start + 1, 150)) {
+      await page.keyboard.press('ArrowRight');
+      await expect(image).toHaveAttribute('src', p.preview_url);
+    }
+    expect(lists.map(q => [q.get('limit'), q.get('offset')])).toEqual([['150', null]]);
+    await viewer.getByRole('button', { name: 'Junk', exact: true }).tap();
+    await expect(image).toHaveAttribute('src', next.preview_url);
+    expect((await (await request.get(`/photos/api/photos/${last.id}`)).json()).visibility).toBe('junk_user');
+    await page.route(`**/api/photos/${after.id}`, route => route.fulfill({ status: 404, json: { detail: 'Next photo unavailable' } }));
+    await page.keyboard.press('j');
+    await expect(viewer).toHaveCount(0);
+    await expect(page.getByRole('alert')).toContainText('Next photo unavailable');
+    await expect(page.locator('.toast')).toContainText('Moved to junk');
+    expect((await (await request.get(`/photos/api/photos/${next.id}`)).json()).visibility).toBe('junk_user');
+  } finally {
+    for (const p of [last, next]) {
+      await request.post('/photos/api/decisions', { data: { photo_ids: [p.id], decision: p.decision || 'cleared' } });
+    }
+  }
+});
+
 test('triage turns the same cached previews in the grid and viewer without changing decisions', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const photos = await Promise.all([1, 2].map(async id => (await page.request.get(`/photos/api/photos/${id}`)).json()));
