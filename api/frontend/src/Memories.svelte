@@ -2,6 +2,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
   import MemorySuggestions from './MemorySuggestions.svelte';
+  import { arrive, present, settle, transitionTime } from './imageLayers.js';
   import { mediaImage } from './mediaImage.js';
   import { MAX_FAMILY, MODES, SPEEDS, caption, emptyHelp, layout, localDate, memoryQuery, step } from './memories.js';
 
@@ -31,6 +32,9 @@
   let seconds = 5;
   let timer;
   let failedId = null;
+  let layers = [];
+  let motion = 'next';
+  const settleTimers = new Set();
   let screen = 'home';
   let memoryTop;
   let selected = [];
@@ -49,7 +53,8 @@
   $: current = view === 'slideshow' ? slides[index] ?? null : null;
   $: if (ready && screen === 'memory') show(mode, personId, familyIds, match, windowDays, year);
   $: schedule(playing, seconds, index, view, slides.length);
-  $: if (current) preload(slides[step(index, 1, slides.length)]);
+  $: showSlide(current);
+  $: if (current) [1, -1].forEach(delta => preload(slides[step(index, delta, slides.length)]));
 
   async function setup() {
     setting = true;
@@ -191,6 +196,7 @@
     index = start;
     playing = play && !reducedMotion;
     failedId = null;
+    motion = 'appear';
     view = 'slideshow';
     await tick();
     if (player && !player.open) player.showModal();
@@ -202,15 +208,45 @@
     if (player?.open) player.close();
   }
 
-  function go(delta) {
+  // Manual steps slide in from the side they come from; autoplay crossfades.
+  function go(delta, kind = delta > 0 ? 'next' : 'prev') {
+    motion = kind;
     index = step(index, delta, slides.length);
   }
 
   function schedule() {
     clearTimeout(timer);
     if (playing && view === 'slideshow' && slides.length > 1) {
-      timer = setTimeout(() => { if (!document.hidden) go(1); else schedule(); }, seconds * 1000);
+      timer = setTimeout(() => { if (!document.hidden) go(1, 'fade'); else schedule(); }, seconds * 1000);
     }
+  }
+
+  function clearSlides() {
+    settleTimers.forEach(clearTimeout);
+    settleTimers.clear();
+    layers = [];
+  }
+
+  // The previous photo stays until the next one has loaded, then both animate.
+  function showSlide(photo) {
+    if (!photo || photo.id === failedId) clearSlides();
+    else layers = present(layers, photo.preview_url, layers.some(layer => layer.state === 'shown') ? motion : 'appear', photo);
+  }
+
+  function slideLoaded(key, node) {
+    const wait = transitionTime(node);
+    const next = arrive(layers, key);
+    if (next === layers) return;
+    failedId = null;
+    layers = next;
+    const settleTimer = setTimeout(() => { settleTimers.delete(settleTimer); layers = settle(layers, key); }, wait + 50);
+    settleTimers.add(settleTimer);
+  }
+
+  function slideFailed(photo) {
+    if (photo.id !== current?.id) return;
+    failedId = photo.id;
+    clearSlides();
   }
 
   function preload(photo) {
@@ -253,7 +289,7 @@
   }
 
   onMount(setup);
-  onDestroy(() => { sequence += 1; clearTimeout(timer); });
+  onDestroy(() => { sequence += 1; clearTimeout(timer); settleTimers.forEach(clearTimeout); });
 </script>
 
 <svelte:window on:keydown={keydown}/>
@@ -400,9 +436,11 @@
     <div class="stage" use:swipe>
       {#if failedId === current.id}
         <p class="stage-error" role="alert">This photo could not be loaded.</p>
-      {:else}
-        <img use:mediaImage={current.preview_url} alt={caption(current) || 'Photo'} draggable="false" on:load={() => failedId = null} on:mediaerror={() => failedId = current.id}/>
       {/if}
+      {#each layers as layer (layer.key)}
+        <img class="slide" data-state={layer.state} data-motion={layer.motion} use:mediaImage={layer.src} alt={layer.state === 'shown' ? caption(layer.data) || 'Photo' : ''}
+          draggable="false" on:load={event => slideLoaded(layer.key, event.currentTarget)} on:mediaerror={() => slideFailed(layer.data)}/>
+      {/each}
     </div>
     <p class="show-caption" aria-live={playing ? 'off' : 'polite'}>
       <span>{current.group}</span>
@@ -472,8 +510,17 @@
   .control:hover { background: #ffffff26; }
   .control.wide { min-width: 96px; }
   /* Definite tracks let the photo's percentage max sizes resolve against the stage instead of growing an auto row. */
-  .stage { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; padding: 0 8px; touch-action: pan-y pinch-zoom; }
-  .stage img { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
+  .stage { flex: 1; min-height: 0; display: grid; grid-template: minmax(0, 1fr) / minmax(0, 1fr); place-items: center; padding: 0 8px; overflow: hidden; touch-action: pan-y pinch-zoom; }
+  .stage > * { grid-area: 1 / 1; }
+  .slide { max-width: 100%; max-height: 100%; object-fit: contain; user-select: none; -webkit-user-drag: none; }
+  /* Data attributes rather than classes: the app's global .next/.previous rules position lightbox buttons. */
+  .slide:not([data-state=shown]) { pointer-events: none; }
+  .slide[data-motion=next], .slide[data-motion=prev] { transition: transform 450ms cubic-bezier(.22, .61, .36, 1); }
+  .slide[data-motion=fade] { transition: opacity 900ms ease-in-out; }
+  .slide[data-motion=appear] { transition: opacity 250ms ease-out; }
+  .slide[data-state=pending]:is([data-motion=fade], [data-motion=appear]), .slide[data-state=leaving][data-motion=fade] { opacity: 0; }
+  .slide[data-state=pending][data-motion=next], .slide[data-state=leaving][data-motion=prev] { transform: translateX(100vw); }
+  .slide[data-state=pending][data-motion=prev], .slide[data-state=leaving][data-motion=next] { transform: translateX(-100vw); }
   .stage-error { margin: 0; color: #f0d9ce; }
   .show-caption { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 8px 14px; flex-shrink: 0; text-align: center; font-size: 13px; color: #d6dcd1; overflow-wrap: anywhere; }
   .show-caption span:first-child { font-weight: 600; color: #fff; }

@@ -86,6 +86,31 @@ async function open(page, { fail = null, landing = false } = {}) {
 const mode = (page, name) => page.getByRole('group', { name: 'Kind of memory' }).getByRole('button', { name });
 const overflows = page => page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
 
+// Waits until a photo change has finished: one picture left and nothing animating.
+async function settled(container) {
+  await expect(container.locator('img')).toHaveCount(1);
+  await expect.poll(() => container.evaluate(node => node.getAnimations({ subtree: true }).length)).toBe(0);
+}
+
+// Records each CSS transition that starts on a picture inside `container`: the layer's state and
+// motion, the animated property, its start and end values, and how many pictures were on screen.
+async function recordMoves(container) {
+  await container.evaluate(node => {
+    node.moves = [];
+    node.addEventListener('transitionrun', event => {
+      const image = event.target;
+      if (image.tagName !== 'IMG') return;
+      const animation = image.getAnimations().find(item => item.transitionProperty === event.propertyName);
+      const [from, to] = animation.effect.getKeyframes().map(frame => frame[event.propertyName === 'transform' ? 'transform' : 'opacity']);
+      const value = text => event.propertyName === 'transform' ? Math.round(new DOMMatrixReadOnly(text).m41) : Number(text);
+      node.moves.push({ state: image.dataset.state, motion: image.dataset.motion, property: event.propertyName,
+        from: value(from), to: value(to), duration: animation.effect.getTiming().duration,
+        images: node.querySelectorAll('img').length, src: image.getAttribute('src') });
+    });
+  });
+  return () => container.evaluate(node => node.moves.splice(0));
+}
+
 test.describe('near New Year in the viewer\'s time zone', () => {
   test.use({ timezoneId: 'America/Chicago' });
 
@@ -273,6 +298,67 @@ test('Memories slideshow plays, steps and closes on a phone', async ({ page }) =
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
+const byState = moves => moves.sort((a, b) => a.state.localeCompare(b.state));
+const slide = id => photo(id, '').preview_url;
+
+test('Memories slideshow slides photos in from the side when stepping and crossfades when playing', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page);
+  await page.getByRole('button', { name: /Open May 1, 2019/ }).click();
+  const show = page.getByRole('dialog', { name: 'Slideshow: Alex through the years' });
+  const stage = show.locator('.stage');
+  await expect(show.getByRole('img', { name: /May 1, 2019/ })).toBeVisible();
+  await settled(stage);
+  const moves = await recordMoves(stage);
+
+  // Next: the new photo enters from the right while the old one leaves to the left, both on screen together.
+  await show.getByRole('button', { name: 'Next photo' }).click();
+  await expect(show.getByRole('img', { name: /June 1, 2019/ })).toBeVisible();
+  await settled(stage);
+  expect(byState(await moves())).toMatchObject([
+    { state: 'leaving', motion: 'next', property: 'transform', from: 0, to: -390, images: 2, src: slide(1) },
+    { state: 'shown', motion: 'next', property: 'transform', from: 390, to: 0, images: 2, src: slide(2) },
+  ]);
+
+  await show.getByRole('button', { name: 'Previous photo' }).click();
+  await expect(show.getByRole('img', { name: /May 1, 2019/ })).toBeVisible();
+  await settled(stage);
+  expect(byState(await moves())).toMatchObject([
+    { state: 'leaving', motion: 'prev', property: 'transform', from: 0, to: 390, images: 2, src: slide(2) },
+    { state: 'shown', motion: 'prev', property: 'transform', from: -390, to: 0, images: 2, src: slide(1) },
+  ]);
+
+  // Autoplay dissolves one photo into the next instead of sliding.
+  await show.getByLabel('Seconds each').selectOption('3');
+  await show.getByRole('button', { name: 'Play slideshow' }).click();
+  await expect(show.getByRole('img', { name: /June 1, 2019/ })).toBeVisible({ timeout: 6000 });
+  await show.getByRole('button', { name: 'Pause slideshow' }).click();
+  await settled(stage);
+  expect(byState(await moves())).toMatchObject([
+    { state: 'leaving', motion: 'fade', property: 'opacity', from: 1, to: 0, images: 2, src: slide(1) },
+    { state: 'shown', motion: 'fade', property: 'opacity', from: 0, to: 1, images: 2, src: slide(2) },
+  ]);
+  await expect(show.getByText('2 of 5')).toBeVisible();
+});
+
+// The app's reduced-motion rule turns every transition off, so photos change at once.
+test('Memories slideshow changes photos without animation when reduced motion is requested', async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await open(page);
+  await page.getByRole('button', { name: /Open May 1, 2019/ }).click();
+  const show = page.getByRole('dialog', { name: 'Slideshow: Alex through the years' });
+  const stage = show.locator('.stage');
+  await expect(show.getByRole('img', { name: /May 1, 2019/ })).toBeVisible();
+  await settled(stage);
+  const moves = await recordMoves(stage);
+  await page.keyboard.press('ArrowRight');
+  await expect(show.getByRole('img', { name: /June 1, 2019/ })).toBeVisible();
+  await settled(stage);
+  await expect(stage.locator('img')).toHaveAttribute('src', slide(2));
+  expect(await moves()).toEqual([]);
+});
+
 // Slideshow previews by photo id: a tall phone shot, a portrait, a panorama and a photo smaller than the stage.
 const PREVIEWS = { 1: [738, 1600], 2: [1200, 1600], 3: [1600, 600], 4: [320, 240] };
 
@@ -289,14 +375,15 @@ for (const [width, height] of [[390, 844], [1440, 900]]) {
     for (const [id, [w, h]] of Object.entries(PREVIEWS)) {
       if (id !== '1') await show.getByRole('button', { name: 'Next photo' }).click();
       await expect(show.getByText(`${id} of 5`)).toBeVisible();
-      await expect(show.getByRole('img')).toHaveJSProperty('naturalWidth', w);
+      await expect(show.locator('.stage img[data-state=shown]')).toHaveJSProperty('naturalWidth', w);
+      await settled(show.locator('.stage'));
       const fit = await show.evaluate(dialog => {
         const stage = dialog.querySelector('.stage');
         const css = getComputedStyle(stage);
         const outer = stage.getBoundingClientRect();
         const room = { left: outer.left + parseFloat(css.paddingLeft), right: outer.right - parseFloat(css.paddingRight),
           top: outer.top + parseFloat(css.paddingTop), bottom: outer.bottom - parseFloat(css.paddingBottom) };
-        const image = stage.querySelector('img').getBoundingClientRect();
+        const image = stage.querySelector('img[data-state=shown]').getBoundingClientRect();
         return { room, image: { left: image.left, right: image.right, top: image.top, bottom: image.bottom, width: image.width, height: image.height },
           controls: dialog.querySelector('footer').getBoundingClientRect().bottom };
       });
@@ -368,15 +455,22 @@ test('phone landing rows rotate single previews, pause, and open suggested or cu
   await expect(rows.nth(3).locator('.hint')).toHaveText('Pairs of your most-photographed people, not inferred family.');
   await expect(landing).not.toContainText(/trip back|Pick a memory|to explore|starting points|quality-ranked/);
   await expect(landing.getByRole('heading', { level: 2 })).toHaveCount(0);
-  const preview = rows.first().locator('.memory-card').first().locator('img');
+  const cover = rows.first().locator('.memory-card').first().locator('.cover');
+  const preview = cover.locator('img[data-state=shown]');
   await expect(preview).toHaveJSProperty('complete', true);
   const initial = await preview.getAttribute('src');
+  const moves = await recordMoves(cover);
   await page.clock.fastForward(6100);
   await expect(preview).not.toHaveAttribute('src', initial);
+  await settled(cover);
+  // The next preview fades in over the previous one, which stays opaque until it is removed.
+  const next = await preview.getAttribute('src');
+  expect(await moves()).toMatchObject([{ state: 'shown', motion: 'fade', property: 'opacity', from: 0, to: 1, images: 2, src: next }]);
   await page.getByRole('button', { name: 'Pause previews' }).click();
-  const paused = await preview.getAttribute('src');
   await page.clock.fastForward(12000);
-  await expect(preview).toHaveAttribute('src', paused);
+  await expect(preview).toHaveAttribute('src', next);
+  await expect(cover.locator('img')).toHaveCount(1);
+  expect(await moves()).toEqual([]);
   for (const name of ['Person over time', 'This day', 'Year recap', 'Our family']) {
     const row = page.getByRole('region', { name, exact: true });
     await row.locator('.memory-card:not(.create-card)').first().click();
@@ -445,7 +539,8 @@ test('batch replacements preserve other photos, survive landing navigation, and 
   await expect(page.getByRole('button', { name: /Open May 1, 2019/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Open June 1, 2019/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'All memories', exact: true }).click();
-  const editedPreview = page.locator('.memory-row').first().locator('.memory-card').first().locator('img');
+  const editedPreview = page.locator('.memory-row').first().locator('.memory-card').first().locator('img[data-state=shown]');
+  await expect(editedPreview).toHaveJSProperty('complete', true);
   await expect(editedPreview).not.toHaveAttribute('src', photo(1, '').thumbnail_url);
   await expect(editedPreview).not.toHaveAttribute('src', photo(2, '').thumbnail_url);
   await page.getByRole('button', { name: 'Create your own: Person over time', exact: true }).click();

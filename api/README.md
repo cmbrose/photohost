@@ -63,7 +63,9 @@ deterministic sample (the same question gives the same photos; nothing is
 learned, scored or shuffled, so near-duplicates can appear). Every mode shows as
 a gallery grouped by year or month and as a slideshow (button, tiles, arrow
 keys, Space, swipe, Esc; the **Slideshow** button autoplays unless the device
-asks for reduced motion). Modes: **Person over time** (one named person, grouped
+asks for reduced motion). In the slideshow, stepping slides the next photo in
+from the side and autoplay crossfades; the current photo stays until the next
+has loaded. Modes: **Person over time** (one named person, grouped
 by year), **This day** (a date's anniversary in earlier years, within 0 to 7
 days either side, grouped by anniversary year; the current year is excluded),
 **Year recap** (one year, grouped by month; defaults to the latest earlier year
@@ -78,8 +80,10 @@ memories and a blurred **Create your own** card at the end. Suggestions use the
 three named people with the most eligible photos, three anniversary windows,
 the three latest earlier years, and pairs of those people (not inferred family
 relationships). Sparse libraries show fewer cards with an explanation. Single
-preview thumbnails rotate every six seconds while the page is visible; **Pause
-previews** stops rotation, and reduced-motion devices start paused.
+preview thumbnails crossfade to the next every six seconds while the page is
+visible; **Pause previews** stops rotation, and reduced-motion devices start
+paused. On devices that ask for reduced motion, slideshow and preview
+transitions are off and photos change at once.
 
 In a gallery, **Select photos** then **Remove & replace** excludes the selected
 photos from that memory and fills their places with other matching photos.

@@ -1,5 +1,6 @@
 <script>
   import { onDestroy, onMount } from 'svelte';
+  import FadeImage from './FadeImage.svelte';
   import Icon from './Icon.svelte';
   import { mediaImage } from './mediaImage.js';
   import { MODES, localDate, memoryQuery } from './memories.js';
@@ -79,7 +80,7 @@
           <button type="button" class="memory-card" on:click={() => choose(card.params)}>
             <span class="cover">
               {#if card.previews.length}
-                <img use:mediaImage={card.previews[(frame + index) % card.previews.length].thumbnail_url} alt="" loading="lazy" width="256" height="256"/>
+                <FadeImage src={card.previews[(frame + index) % card.previews.length].thumbnail_url}/>
               {/if}
               <span class="cover-icon"><Icon name="play" size={22}/></span>
             </span>
