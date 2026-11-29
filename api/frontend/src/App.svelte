@@ -167,6 +167,7 @@
     await tick();
     searchInput.focus();
     searchInput.setSelectionRange(cursor, cursor);
+    scheduleLiveSearch();
   }
   function searchKeydown(event) {
     if (!mention || !searchFocused) return;
@@ -181,7 +182,31 @@
   }
   // A person filter alone is a search too: it is how People opens a person whose name is shared.
   function hasSearch(text, values) { return !!(text.trim() || values.person_id || [].concat(values.person_ids || []).length); }
-  function submitSearch() {
+  // A mention applies once its name is quoted and closed, as choosing from the list inserts it.
+  // Half-typed names such as `@Al` would only produce an unknown-person error.
+  function mentionsSettled(text) {
+    for (let rest = text, found; (found = /(^|\s)@/.exec(rest));) {
+      const tail = rest.slice(found.index + found[0].length);
+      const quoted = /^"(?:\\.|[^"\\])*"(?=\s|$)/.exec(tail);
+      if (!quoted) return false;
+      rest = tail.slice(quoted[0].length);
+    }
+    return true;
+  }
+  const liveSearchDelay = 400;
+  let liveSearchTimer = null;
+  // True while the current history entry was made by live typing, so further typing replaces it.
+  let liveSearchEntry = false;
+  function cancelLiveSearch() { clearTimeout(liveSearchTimer); liveSearchTimer = null; }
+  function scheduleLiveSearch() {
+    cancelLiveSearch();
+    if (query.trim() !== submittedQuery.trim() && mentionsSettled(query)) liveSearchTimer = setTimeout(applyLiveSearch, liveSearchDelay);
+  }
+  function applyLiveSearch() {
+    cancelLiveSearch();
+    if (query.trim() !== submittedQuery.trim() && mentionsSettled(query)) applySearch(true);
+  }
+  function applySearch(live, replace = liveSearchEntry) {
     mention = null;
     peopleRequest++;
     let carried = grid ? filter : {};
@@ -189,7 +214,18 @@
       const { sort, ...otherFilters } = carried;
       carried = otherFilters;
     }
-    navigate(hasSearch(query, carried) ? 'search' : 'library', carried, null, 'push', query);
+    // One typing session is one history entry: Back leaves the search instead of replaying each pause.
+    navigate(hasSearch(query, carried) ? 'search' : 'library', carried, null, replace ? 'replace' : 'push', query, live);
+  }
+  function submitSearch() { applySearch(false); }
+  function clearSearch() {
+    const applied = submittedQuery.trim() !== '';
+    cancelLiveSearch();
+    query = '';
+    mention = null;
+    peopleRequest++;
+    if (applied) applySearch(false, false);
+    searchInput.focus();
   }
   let loadedBuild = null;
   let updateAvailable = false;
@@ -413,7 +449,9 @@
     }
   }
   // historyMode 'top' is the menu: it adds a history entry like 'push' but starts a fresh breadcrumb trail.
-  async function navigate(next, nextFilter = {}, nextPlaceRegion = next === page && nextFilter === filter ? placeRegion : null, historyMode = 'push', searchQuery = next === page ? submittedQuery : query) {
+  async function navigate(next, nextFilter = {}, nextPlaceRegion = next === page && nextFilter === filter ? placeRegion : null, historyMode = 'push', searchQuery = next === page ? submittedQuery : query, live = false) {
+    cancelLiveSearch();
+    liveSearchEntry = live;
     const pushing = historyMode === 'push' || historyMode === 'top';
     if (next === 'people' && nextFilter.person_id) {
       // A named person's photos are a person search, so People and @name share one page.
@@ -922,8 +960,8 @@
       <button class="icon-button mobile-menu" bind:this={navToggle} aria-label="Toggle navigation" aria-controls="site-navigation" aria-expanded={mobileNav} on:click={toggleMobileNav}><Icon name="menu"/></button>
       <form class="search-box" on:submit|preventDefault={submitSearch}>
         <Icon name="search" size={18}/>
-        <input aria-label="Search photos" bind:this={searchInput} bind:value={query} placeholder="Search photos or @name" autocomplete="off" aria-autocomplete="list" aria-controls={mention && searchFocused ? 'person-suggestions' : undefined} aria-activedescendant={mention && searchFocused && suggestions.length ? `person-suggestion-${suggestionIndex}` : undefined} on:input={updateMention} on:click={updateMention} on:keyup={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateMention(); }} on:focus={() => { searchFocused = true; peoplePromise = null; }} on:blur={() => searchFocused = false} on:keydown={searchKeydown}/>
-        <kbd>↵</kbd>
+        <input aria-label="Search photos" bind:this={searchInput} bind:value={query} placeholder="Search photos or @name" autocomplete="off" enterkeyhint="search" aria-autocomplete="list" aria-controls={mention && searchFocused ? 'person-suggestions' : undefined} aria-activedescendant={mention && searchFocused && suggestions.length ? `person-suggestion-${suggestionIndex}` : undefined} on:input={() => { updateMention(); scheduleLiveSearch(); }} on:click={updateMention} on:keyup={event => { if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) updateMention(); }} on:focus={() => { searchFocused = true; peoplePromise = null; }} on:blur={() => { searchFocused = false; if (liveSearchTimer) applyLiveSearch(); }} on:keydown={searchKeydown}/>
+        {#if query}<button class="search-clear" type="button" aria-label="Clear search" on:mousedown|preventDefault on:click={clearSearch}><Icon name="close" size={16}/></button>{/if}
         {#if mention && searchFocused}
           <div class="person-suggestions" id="person-suggestions" role="listbox" aria-label="Person suggestions">
             {#each suggestions as person, index}

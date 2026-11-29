@@ -707,6 +707,11 @@ Use `@` in the search bar to suggest people. Select names such as
 including face assignments, corrections, and manual person tags. Names with
 spaces are quoted automatically. Remove a mention to broaden the results;
 add ordinary text to search semantically within the matching photos.
+The search applies as you type, shortly after you pause, and when you leave the
+box; Return applies it at once. A mention applies once you choose its name from
+the suggestions or close its quotes, so a half-typed `@Al` waits. The **×** in
+the box clears the text and removes the search. One typing session is one
+browser history entry, so Back leaves the search.
 Recently labeled stays selected when you edit a search. It uses the newest
 current assignment or tag for any selected person, or any visible person when
 none is selected. Albums start in their saved order. Word searches start in

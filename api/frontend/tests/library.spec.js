@@ -440,7 +440,7 @@ for (const width of [1280, 390]) {
     await expect(page.locator('.grid-toolbar')).toContainText('170');
     expect(requests.at(-1)).toBe('@"Alex Smith" @"Taylor James" ');
     await expect(page.getByRole('button', { name: 'Load more photographs' })).toBeVisible();
-    await search.fill('unsent edit');
+    await search.fill('unsent @"Tay');
     await page.locator('.gallery-viewport').evaluate(node => { node.scrollTop = node.scrollHeight; });
     await expect(page.locator('.load-more')).toHaveCount(0);
     expect(requests.at(-1)).toBe('@"Alex Smith" @"Taylor James" ');
@@ -645,7 +645,7 @@ test('search and dates compose in either order and restore with history', async 
   await page.reload();
   await expect(toolbar).toContainText('1 matches');
   await expect(search).toHaveValue('@"Composition Browser"');
-  await search.fill('unsent');
+  await search.fill('@"Unfinished');
   await setDates('2024-12-02', '2024-12-03');
   await expect(toolbar).toContainText('0 matches');
   expect((await page.evaluate(() => history.state.photoHostRoute)).query).toBe('@"Composition Browser"');
@@ -670,10 +670,111 @@ test('search pagination retains filters and submitted query', async ({ page }) =
   await search.fill('beach');
   await search.press('Enter');
   await expect(page.getByRole('button', { name: 'Load more photographs' })).toBeVisible();
-  await search.fill('unsent');
+  await search.fill('@"Unfinished');
   await page.locator('.gallery-viewport').evaluate(node => { node.scrollTop = node.scrollHeight; });
   await expect(page.locator('.load-more')).toHaveCount(0);
   expect(requests.at(-1)).toMatchObject({ q: 'beach', start_date: '2024-01-01', end_date: '2024-12-31', offset: '150' });
+});
+
+test('search applies while typing, is one history entry, and clears with the x button', async ({ page }) => {
+  const requests = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/api/search')) requests.push(url.searchParams.get('q'));
+  });
+  await page.goto('/photos/#library');
+  const search = page.getByRole('textbox', { name: 'Search photos' });
+  const clear = page.getByRole('button', { name: 'Clear search' });
+  const toolbar = page.locator('.grid-toolbar');
+  const searchHeading = page.getByRole('heading', { name: 'Search', exact: true });
+  const timeline = page.getByRole('heading', { name: 'Timeline', exact: true });
+  await expect(toolbar).toContainText('240 photos');
+  await expect(clear).toHaveCount(0);
+  const entries = await page.evaluate(() => history.length);
+  await search.pressSequentially('sunset', { delay: 40 });
+  await expect(searchHeading).toBeVisible();
+  await expect(toolbar).toContainText('matches');
+  await expect(search).toBeFocused();
+  expect(requests).toEqual(['sunset']);
+  expect(await page.evaluate(() => history.length)).toBe(entries + 1);
+  await search.pressSequentially(' beach', { delay: 40 });
+  await expect.poll(() => requests.at(-1)).toBe('sunset beach');
+  expect(await page.evaluate(() => history.length)).toBe(entries + 1);
+  await page.goBack();
+  await expect(timeline).toBeVisible();
+  await expect(search).toHaveValue('');
+  await expect(clear).toHaveCount(0);
+
+  await search.fill('ocean');
+  await expect(searchHeading).toBeVisible();
+  await clear.click();
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  await expect(timeline).toBeVisible();
+  await expect(toolbar).toContainText('240 photos');
+  await expect(clear).toHaveCount(0);
+
+  // Clearing text that was never applied leaves the page alone.
+  const before = requests.length;
+  await search.fill('@"Unfinished');
+  await clear.click();
+  await expect(search).toHaveValue('');
+  await page.waitForTimeout(600);
+  await expect(timeline).toBeVisible();
+  expect(requests.length).toBe(before);
+});
+
+test('search applies when you leave the box without waiting for the pause', async ({ page }) => {
+  const requests = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/api/search')) requests.push(url.searchParams.get('q'));
+  });
+  await page.goto('/photos/#library');
+  const search = page.getByRole('textbox', { name: 'Search photos' });
+  await expect(page.locator('.grid-toolbar')).toContainText('240 photos');
+  // Typing and leaving in one task is far inside the typing pause, so only leaving can have applied it.
+  const applied = await search.evaluate(async input => {
+    input.focus();
+    input.value = 'ocean';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.blur();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return history.state.photoHostRoute.query;
+  });
+  expect(applied).toBe('ocean');
+  await expect(page.getByRole('heading', { name: 'Search', exact: true })).toBeVisible();
+  await page.waitForTimeout(600);
+  expect(requests).toEqual(['ocean']);
+  await search.fill('sunny');
+  await search.press('Tab');
+  await expect.poll(() => requests.at(-1)).toBe('sunny');
+  await page.waitForTimeout(600);
+  expect(requests).toEqual(['ocean', 'sunny']);
+});
+
+test('a half-typed person mention waits, and choosing the person searches without Enter', async ({ page }) => {
+  const requests = [];
+  await page.route('**/photos/api/people', route => route.fulfill({ json: { items: [{ person_id: 1, name: 'Alex Smith' }] } }));
+  await page.route('**/photos/api/search?*', route => {
+    requests.push(new URL(route.request().url()).searchParams.get('q'));
+    return route.fulfill({ json: {
+      items: [], total: 0, text: '', people: [{ id: 1, name: 'Alex Smith' }], sort: 'date', sorts: ['date', 'recently_labeled'],
+    } });
+  });
+  await page.goto('/photos/#library');
+  const search = page.getByRole('textbox', { name: 'Search photos' });
+  await search.fill('beach @Al');
+  await expect(page.getByRole('option', { name: 'Alex Smith' })).toBeVisible();
+  await search.press('Tab');
+  await page.waitForTimeout(600);
+  expect(requests).toEqual([]);
+  await search.focus();
+  await page.getByRole('option', { name: 'Alex Smith' }).click();
+  await expect(search).toHaveValue('beach @"Alex Smith" ');
+  await expect.poll(() => requests).toEqual(['beach @"Alex Smith" ']);
+  await page.waitForTimeout(600);
+  expect(requests).toEqual(['beach @"Alex Smith" ']);
 });
 
 test('browser history restores pages and searches without adding refresh entries', async ({ page }) => {

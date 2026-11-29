@@ -46,6 +46,36 @@ test('keyboard skips closed phone navigation and can open, dismiss, and navigate
   await expect(first).toBeFocused();
 });
 
+test('phone search applies as you type and its clear button is a full-size target', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/photos/#library');
+  const box = page.locator('.search-box');
+  const search = page.getByRole('textbox', { name: 'Search photos' });
+  const clear = page.getByRole('button', { name: 'Clear search' });
+  await expect(page.locator('.grid-toolbar')).toContainText('240 photos');
+  await expect(clear).toHaveCount(0);
+  const emptyHeight = (await box.boundingBox()).height;
+  await search.pressSequentially('sunset', { delay: 40 });
+  await expect(page.getByRole('heading', { name: 'Search', exact: true })).toBeVisible();
+  await expect(page.locator('.grid-toolbar')).toContainText('matches');
+  await expect(clear).toBeInViewport({ ratio: 1 });
+  const target = await clear.boundingBox();
+  expect(target.width).toBeGreaterThanOrEqual(44);
+  expect(target.height).toBeGreaterThanOrEqual(44);
+  expect((await box.boundingBox()).height).toBe(emptyHeight);
+  const input = await search.boundingBox();
+  expect(input.x + input.width).toBeLessThanOrEqual(target.x);
+  await expect(page.getByRole('combobox', { name: 'Sort photos' })).toBeInViewport({ ratio: 1 });
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.screenshot({ path: testInfo.outputPath('live-search-390.png') });
+  await clear.tap();
+  await expect(search).toHaveValue('');
+  await expect(search).toBeFocused();
+  await expect(page.getByRole('heading', { name: 'Timeline', exact: true })).toBeVisible();
+  await expect(search).toBeInViewport({ ratio: 1 });
+  await expect(clear).toHaveCount(0);
+});
+
 test('instruction text on phone panels meets normal-text contrast', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   for (const [route, ready] of [
