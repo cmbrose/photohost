@@ -109,10 +109,9 @@ def test_one_commit_cannot_be_recorded_with_two_trees(env):
     assert "different tree" in out["error"]
 
 
-def test_a_revised_commit_gets_a_fresh_disposition_and_the_old_approval_cannot_carry_over(env):
+def test_a_revised_commit_gets_a_fresh_disposition_and_supersedes_the_unaccepted_one(env):
     open_record(env, suggestion=SUGGESTION)
     make_ready(env)
-    env.ok("accept", role="main", actor="main", facts=facts(), input={"commit": COMMIT_A})
     revised = env.ok("open", facts=facts(COMMIT_B, TREE_B), input={"inherit_from": COMMIT_A})["record"]
     assert revised["disposition"]["state"] == "draft"
     assert revised["owner"] == "owner-session" and revised["correlation"]["key"] == "trial-1"
@@ -312,6 +311,89 @@ def test_reject_and_withdraw_are_terminal_and_need_a_fresh_record(env):
     env.refused("withdraw", facts=facts(), input={"commit": COMMIT_A, "reason": "late"})
     open_record(env, COMMIT_B, TREE_B, correlation="other")
     assert env.ok("withdraw", facts=facts(COMMIT_B, TREE_B), input={"commit": COMMIT_B, "reason": "dropped"})["record"]["disposition"]["state"] == "withdrawn"
+
+
+def record_bytes(env, commit=COMMIT_A):
+    return (env.root / "candidates" / f"{commit}.json").read_bytes()
+
+
+def accepted_a(env):
+    open_record(env)
+    make_ready(env)
+    env.ok("accept", role="main", actor="main", facts=facts(), input={"commit": COMMIT_A})
+    return record_bytes(env)
+
+
+def test_after_main_accepts_the_owner_cannot_withdraw_and_must_ask_main(env):
+    before = accepted_a(env)
+    out = env.refused("withdraw", facts=facts(), input={"commit": COMMIT_A, "reason": "found a bug"})
+    assert out["state"] == "accepted" and "only main can stop it" in out["error"] and "severity='decision'" in out["error"]
+    assert record_bytes(env) == before
+    env.ok("finding", facts=facts(), input={"commit": COMMIT_A, "key": "stop", "to": "main", "severity": "decision",
+                                            "summary": "Please reject: found a bug."})
+    rejected = env.ok("reject", role="main", actor="main", facts=facts(), input={"commit": COMMIT_A, "reason": "owner asked"})
+    assert rejected["record"]["disposition"]["state"] == "rejected"
+
+
+def test_concurrent_accept_and_withdraw_never_both_succeed(env):
+    for attempt in range(6):
+        commit, tree = format(attempt + 10, "x") * 40, TREE_A
+        open_record(env, commit, tree, correlation=f"race-{attempt}")
+        env.pass_all()
+        env.ok("ready", facts=facts(commit, tree), input={"commit": commit})
+        requests = [{"command": "accept", "role": "main", "actor": "main", "facts": facts(commit, tree), "input": {"commit": commit}},
+                    {"command": "withdraw", "role": "owner", "actor": "owner-session", "facts": facts(commit, tree),
+                     "input": {"commit": commit, "reason": "race"}}]
+        if attempt % 2:
+            requests.reverse()
+        procs = [subprocess.Popen([sys.executable, str(DEPLOY / "release_record.py"), "--root", str(env.root),
+                                   "--verified-root", str(env.verified), "--deployed-marker", str(env.marker)],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  env={**os.environ, "PHOTOHOST_RELEASE_LOCK_TIMEOUT": "20"}) for _ in requests]
+        for proc, request in zip(procs, requests):
+            proc.stdin.write(json.dumps(request).encode())
+            proc.stdin.close()
+        outcomes = {request["command"]: proc.wait(timeout=60) for proc, request in zip(procs, requests)}
+        state = env.ok("show", facts=facts(commit, tree), input={"commit": commit})["record"]["disposition"]["state"]
+        assert sorted(outcomes.values()) == [0, 1], outcomes
+        assert state == ("accepted" if outcomes["accept"] == 0 else "withdrawn"), (outcomes, state)
+
+
+def test_a_revision_waits_while_main_holds_an_accepted_candidate(env):
+    before = accepted_a(env)
+    for data in ({"inherit_from": COMMIT_A}, {"correlation_key": "trial-1", "owner": "owner-session", **complete()}):
+        out = env.refused("open", facts=facts(COMMIT_B, TREE_B), input=data)
+        assert out["accepted"] == [COMMIT_A] and "only main can stop it" in out["error"]
+    assert not (env.root / "candidates" / f"{COMMIT_B}.json").exists() and record_bytes(env) == before
+    assert open_record(env, COMMIT_C, TREE_B, correlation="unrelated")["disposition"]["state"] == "draft"
+    go_live(env)
+    revised = env.ok("open", facts=facts(COMMIT_B, TREE_B), input={"inherit_from": COMMIT_A})["record"]
+    assert revised["disposition"]["state"] == "draft" and revised["supersedes"] == [] and revised["revises"] == COMMIT_A
+    assert all(revised[claim] is None for claim in ("risk", "rollback", "evidence", "post_check"))
+    old = env.ok("show", facts=facts(), input={"commit": COMMIT_A})["record"]
+    assert old["disposition"]["state"] == "deployed" and old["superseded_by"] == COMMIT_B
+
+
+def test_repairing_an_interrupted_revision_never_supersedes_a_candidate_main_accepted_meanwhile(env, monkeypatch):
+    open_record(env)
+    make_ready(env)
+    real, calls = rr.Store.write, []
+
+    def flaky(self, record):
+        calls.append(record["candidate"]["commit"])
+        if len(calls) == 2:
+            raise OSError("power loss")
+        return real(self, record)
+
+    monkeypatch.setattr(rr.Store, "write", flaky)
+    assert env.run("open", facts=facts(COMMIT_B, TREE_B), input={"inherit_from": COMMIT_A})[0] == 1
+    monkeypatch.setattr(rr.Store, "write", real)
+    env.ok("accept", role="main", actor="main", facts=facts(), input={"commit": COMMIT_A})
+    before = record_bytes(env)
+    assert env.ok("open", facts=facts(COMMIT_B, TREE_B), input={"inherit_from": COMMIT_A})["status"] == "exists"
+    assert record_bytes(env) == before
+    out = env.refused("ready", facts=facts(COMMIT_B, TREE_B), input={"commit": COMMIT_B})
+    assert out["accepted"] == [COMMIT_A] and record_bytes(env) == before
 
 
 def sent(env, kind="ready", role="owner", actor="owner-session", commit=COMMIT_A, to="router"):

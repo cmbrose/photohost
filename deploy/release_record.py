@@ -42,6 +42,10 @@ EVIDENCE = re.compile(
     r"^(?:[Dd]:\\PhotoHost\\work\\\S+|/mnt/d/PhotoHost/work/\S+|git:[0-9a-f]{7,64}|repo:[A-Za-z0-9_./-]+)$")
 STATES = ("draft", "ready", "accepted", "deployed", "rejected", "withdrawn", "superseded")
 LIVE = ("draft", "ready", "accepted")
+# After main accepts a candidate only main changes its disposition, so a deploy in progress never acts on a stale answer.
+OWNER_CLOSABLE = ("draft", "ready")
+ASK_MAIN = ("main has accepted {}; only main can stop it now. Record finding -Data @{{to='main'; severity='decision'; "
+            "...}} asking main to reject it; nothing changed")
 SEVERITIES = ("info", "risk", "decision")
 V1_KEYS = ("suggestion_id", "generation", "assignment_key", "input_revision")
 REQUEST_KINDS = ("implementation", "review", "diagnosis", "coordination")
@@ -330,6 +334,11 @@ def cmd_open(store, req):
     for sibling in siblings:
         if sibling["correlation"]["suggestion"] != sug:
             refuse("another candidate with this correlation key carries different Suggestion v1 keys")
+    accepted = sorted({r["candidate"]["commit"] for r in [*siblings, *([inherited] if inherited else [])]
+                       if r["disposition"]["state"] == "accepted"})
+    if accepted:
+        refuse(ASK_MAIN.format(", ".join(c[:12] for c in accepted)) + "; open the revision after main rejects or deploys it",
+               accepted=accepted)
     stamp = now()
     record = {
         "schema": SCHEMA, "revision": 0, "created_at": stamp, "updated_at": stamp,
@@ -337,7 +346,7 @@ def cmd_open(store, req):
         "owner": text(data.get("owner") or source.get("owner"), "owner", 100),
         "contributors": contributors(data.get("contributors", source.get("contributors", []))),
         "correlation": {"key": correlation_key, "suggestion": sug},
-        "supersedes": [r["candidate"]["commit"] for r in siblings if r["disposition"]["state"] in LIVE],
+        "supersedes": [r["candidate"]["commit"] for r in siblings if r["disposition"]["state"] in OWNER_CLOSABLE],
         "superseded_by": None,
         "revises": inherited["candidate"]["commit"] if inherited else None,
         "gates": {suite: {"key": value, "recorded": False} for suite, value in facts["gate_keys"].items()},
@@ -356,13 +365,13 @@ def repair_supersession(store, record, req):
     # The new record is written first, so a crash before this pass leaves it discoverable and a repeated open finishes it.
     for commit in record["supersedes"]:
         older = store.read(commit)
-        if older and older["disposition"]["state"] in LIVE and older["superseded_by"] is None:
+        if older and older["disposition"]["state"] in OWNER_CLOSABLE and older["superseded_by"] is None:
             older["superseded_by"] = record["candidate"]["commit"]
             set_state(older, req, "superseded", f"revised by {record['candidate']['commit'][:12]}")
             store.write(older)
     # A record main already rejected is not reopened or relabeled, but it points at its replacement.
     older = store.read(record["revises"]) if record.get("revises") else None
-    if older and older["superseded_by"] is None:
+    if older and older["superseded_by"] is None and older["disposition"]["state"] != "accepted":
         older["superseded_by"] = record["candidate"]["commit"]
         touch(older, req, "revised", revised_by=record["candidate"]["commit"])
         store.write(older)
@@ -409,6 +418,12 @@ def cmd_ready(store, req):
     if record["disposition"]["state"] in ("ready", "accepted", "deployed"):
         return result("unchanged", record)
     require(record, ("draft",), "mark ready")
+    accepted = sorted(r["candidate"]["commit"] for r in store.all()
+                      if r["correlation"]["key"] == record["correlation"]["key"]
+                      and r["candidate"]["commit"] != record["candidate"]["commit"] and r["disposition"]["state"] == "accepted")
+    if accepted:
+        refuse(ASK_MAIN.format(", ".join(c[:12] for c in accepted)) + "; mark this revision ready after main rejects or "
+               "deploys it", accepted=accepted)
     facts = facts_for(req)
     if (facts["commit"], facts["tree"]) != (record["candidate"]["commit"], record["candidate"]["tree"]):
         refuse("the checkout is not this candidate's commit and tree; run from the candidate checkout")
@@ -455,6 +470,8 @@ def end_state(state, previous_states, what):
         record = needs_record(store, req)
         if record["disposition"]["state"] == state:
             return result("unchanged", record)
+        if record["disposition"]["state"] == "accepted" and "accepted" not in previous_states:
+            refuse(ASK_MAIN.format(record["candidate"]["commit"][:12]), state="accepted")
         require(record, previous_states, what)
         set_state(record, req, state, text((req.get("input") or {}).get("reason"), "reason", 300))
         store.write(record)
@@ -771,7 +788,7 @@ def cmd_list(store, req):
 COMMANDS = {
     "open": cmd_open, "update": cmd_update, "ready": cmd_ready, "accept": cmd_accept,
     "reject": end_state("rejected", ("draft", "ready", "accepted"), "reject"),
-    "withdraw": end_state("withdrawn", ("draft", "ready", "accepted"), "withdraw"),
+    "withdraw": end_state("withdrawn", OWNER_CLOSABLE, "withdraw"),
     "confirm-deployed": cmd_confirm_deployed, "finding": cmd_finding, "resolve-finding": cmd_resolve_finding,
     "observe": cmd_observe, "notify": cmd_notify, "notify-receipt": cmd_notify_receipt, "show": cmd_show, "list": cmd_list,
 }

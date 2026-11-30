@@ -101,7 +101,10 @@ shared records.
   then `ready` from the clean, committed checkout after the gate. `reply` is the
   owner-readable sentence the router will use (required with `suggestion`). `ready`
   refuses unless every suite key has a recorded pass, `main` is still the base,
-  and every field is stated. `update` edits a draft; `withdraw` closes it.
+  and every field is stated. `update` edits a draft; `withdraw` closes a draft
+  or ready record. Once main accepts, only main changes the disposition:
+  `withdraw` refuses, so record `finding -Data @{to='main'; severity='decision';
+  ...}` asking main to reject it, and message main at once.
 - Hand-off to main: after `ready`, `notify -Data @{kind='ready'; to='main'}`.
   Only a `prepared` answer with `send_permitted:true` authorizes sending its
   one-line message (commit, tree, pointer to `show`); record `notify-receipt`.
@@ -110,10 +113,14 @@ shared records.
   record, not only Suggestion-correlated ones.
 - A revised commit is a new record: `open -Data @{inherit_from=<old commit>}`
   carries only the owner, correlation and Suggestion keys. It never carries a
-  claim, gate pass or approval, and it supersedes the older unfinished record.
-  Re-state the claims and re-run the gate for the new SHA.
+  claim, gate pass or approval, and it supersedes the older draft or ready
+  record. While main holds an accepted candidate with the same correlation,
+  `open` and `ready` for a revision refuse; revise after main rejects or
+  deploys it. Re-state the claims and re-run the gate for the new SHA.
 - Main: `list -Role main -Actor main -Data @{attention=$true}` shows deploy-ready,
   unresolved-owner and risk/decision items only. `accept` re-checks the passes.
+  Re-read each accepted candidate immediately before Sync: an open decision
+  finding there is the owner asking to stop, and only main's `reject` stops it.
   After `Start-PhotoHost.ps1`, `confirm-deployed -Rev <candidate>` reads the
   live marker once and git decides whether that exact candidate is contained in
   that exact live commit; the request carries both ids and the helper refuses an

@@ -214,6 +214,25 @@ try {
     $out = & (Join-Path $PSScriptRoot 'Invoke-PhotoHostRelease.ps1') list -Role main -Actor harness-readonly
     $json = try { ($out -join "`n") | ConvertFrom-Json -AsHashtable } catch { $null }
     Check 'S8 Invoke-PhotoHostRelease.ps1 list answers ok' ($LASTEXITCODE -eq 0 -and $json -and $json.ok) "exit $LASTEXITCODE"
+
+    Write-Log '--- S9: once main accepts, the owner can neither withdraw nor supersede the candidate'
+    $s9 = Copy-Records $template 's9'
+    Fixture-Git checkout -q -b cand-d main
+    Fixture-Commit 'cand-d.txt' 'cand-d revision of A'
+    $D = Rev 'cand-d'
+    Fixture-Git checkout -q cand-b
+    $before = Record-Hash $s9 $A
+    $r = Release $s9 'withdraw' $A @{ reason = 'owner found a bug' }
+    Check 'S9a owner withdraw of accepted A is refused and points to a decision finding' ($r.Code -eq 1 -and $r.Json.state -eq 'accepted' -and $r.Json.error -match 'only main can stop it' -and $r.Json.error -match "severity='decision'") $r.Json.error
+    $r = Release $s9 'open' $D @{ inherit_from = $A }
+    Check 'S9b a revision of accepted A is refused and no record is created' ($r.Code -eq 1 -and $r.Json.accepted -contains $A -and -not (Test-Path -LiteralPath (Join-Path $s9.Win "candidates\$D.json"))) $r.Json.error
+    Check 'S9c A is byte-identical and still accepted' ((Record-Hash $s9 $A) -eq $before -and (Record-State $s9 $A) -eq 'accepted')
+    $r = Release $s9 'finding' $A @{ key = 'stop-a'; to = 'main'; severity = 'decision'; summary = 'Please reject A.' }
+    Check 'S9d the owner can still record a decision finding for main' ($r.Code -eq 0) $r.Json.error
+    $r = Release $s9 'reject' $A @{ reason = 'owner asked' } 'main'
+    Check 'S9e main can reject it' ($r.Code -eq 0 -and $r.Json.record.disposition.state -eq 'rejected') $r.Json.error
+    $r = Release $s9 'open' $D @{ inherit_from = $A }
+    Check 'S9f after main rejects, the revision opens as a fresh draft' ($r.Code -eq 0 -and $r.Json.record.disposition.state -eq 'draft' -and $r.Json.record.revises -eq $A) $r.Json.error
 }
 catch {
     Check 'harness completed without an unexpected error' $false $_.Exception.Message
