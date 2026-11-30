@@ -1555,12 +1555,16 @@ test('photo submissions retain scroll and all loaded timeline pages', async ({ p
   await page.route('**/photos/api/decisions', route => route.fulfill({ json: { updated: 1 } }));
   await page.goto('/photos/');
   const grid = page.locator('.gallery-viewport');
+  const loadMore = page.getByRole('button', { name: 'Load more photographs' });
   await expect(page.locator('.photo-tile').first()).toBeVisible();
   while (loaded < photos.length) {
     const previous = loaded;
+    // Gallery ignores scrolls while a page is loading, so wait for the previous page to finish.
+    await expect(loadMore).toBeEnabled();
     await grid.evaluate(node => { node.scrollTop = node.scrollHeight; });
     await expect.poll(() => loaded).toBeGreaterThan(previous);
   }
+  await expect(page.locator('.load-more')).toHaveCount(0);
   await grid.evaluate(node => { node.scrollTop = node.scrollHeight * 0.8; });
   const photo = await grid.evaluate(node => {
     const bounds = node.getBoundingClientRect();
