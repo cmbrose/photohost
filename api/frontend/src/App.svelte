@@ -319,8 +319,17 @@
     if (hiddenAt < 0 || performance.now() - hiddenAt < resumeAfterMs) return;
     const startedAt = performance.now();
     const returnPage = page;
-    fetch(`${base}/health`, { cache: 'no-store' }).then(response => {
-      if (response.ok && !document.hidden && hiddenAt < startedAt) sendTiming('resume', performance.now() - startedAt, returnPage, false);
+    fetch(`${base}/health`, { cache: 'no-store' }).then(async response => {
+      if (!response.ok || document.hidden || hiddenAt >= startedAt) return;
+      sendTiming('resume', performance.now() - startedAt, returnPage, false);
+      await response.arrayBuffer();
+      if (document.hidden || hiddenAt >= startedAt) return;
+      const timing = performance.getEntriesByName(response.url, 'resource')
+        .find(entry => entry.initiatorType === 'fetch' && entry.startTime >= startedAt);
+      if (!timing || ![timing.startTime, timing.requestStart, timing.responseStart].every(Number.isFinite)
+        || timing.requestStart <= 0 || timing.requestStart < timing.startTime || timing.responseStart < timing.requestStart) return;
+      sendTiming('resume-connect', timing.requestStart - timing.startTime, returnPage, false);
+      sendTiming('resume-headers', timing.responseStart - timing.requestStart, returnPage, false);
     }).catch(() => {});
   });
   const timingPages = new Set([...timedPages, 'face-check', 'duplicate-preview', 'duplicate-conflicts', 'contribute', 'suggestions', 'changelog']);

@@ -560,6 +560,20 @@ next tap. Its successful, still-visible round trip is reported as `resume`
 with the page shown when it became visible. Routes not listed above as timed pages are reported as
 `contribute`, `suggestions`, `changelog`, or otherwise `other`. Both use `f=0`.
 
+After draining that same tiny health response, optional Resource Timing
+samples report `resume-connect` (`requestStart - startTime`, browser scheduling,
+DNS and connection setup) and `resume-headers` (`responseStart - requestStart`,
+request/response transit and server wait). Connection reuse can make the first
+phase zero; neither phase isolates Tailscale or server execution. The original
+`resume` still ends at the fetch header callback, so it can also include
+main-thread delivery delay. Missing, cleared, stale or inaccessible entries
+omit both phases instead of inventing zero. They use the same fixed page,
+path and whole-millisecond fields and private log retention; no URLs or
+identifiers are emitted. At most two extra beacons accompany a successful,
+still-visible long-background probe; there are no additional health requests.
+Use naturally slow resumes with these phases to separate pre-request delays
+from first-byte waits, not to claim a measured phone-latency improvement.
+
 ## Validation and HTTP contract
 
 From the repository root:

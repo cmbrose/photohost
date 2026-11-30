@@ -924,12 +924,21 @@ test(`page timing beacons report cold load and in-app views with only fixed fiel
 });
 }
 
-test('returning after a long background warms the connection once and reports its round trip', async ({ page }) => {
-  await page.addInitScript(() => {
+for (const resourceTiming of [true, false]) {
+test(`returning after a long background reports its round trip with resource timing ${resourceTiming ? 'available' : 'unavailable'}`, async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addInitScript(resourceTiming => {
     let hidden = false;
     let offset = 0;
     const now = performance.now.bind(performance);
+    const entries = performance.getEntriesByName.bind(performance);
     performance.now = () => now() + offset;
+    performance.getEntriesByName = (name, type) => resourceTiming ? entries(name, type).map(entry => ({
+      initiatorType: entry.initiatorType,
+      startTime: entry.startTime + offset,
+      requestStart: entry.requestStart > 0 ? entry.requestStart + offset : 0,
+      responseStart: entry.responseStart > 0 ? entry.responseStart + offset : 0,
+    })) : [];
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
     window.background = ms => {
       hidden = true;
@@ -938,13 +947,18 @@ test('returning after a long background warms the connection once and reports it
       hidden = false;
       document.dispatchEvent(new Event('visibilitychange'));
     };
-  });
+  }, resourceTiming);
   const health = [];
   const resumes = [];
+  const phases = [];
   page.on('request', request => {
     const url = new URL(request.url());
     if (url.pathname === '/photos/api/health') health.push(url.pathname);
     if (url.pathname === '/photos/api/client-timing' && url.searchParams.get('m') === 'resume') resumes.push(Object.fromEntries(url.searchParams));
+    if (url.pathname === '/photos/api/client-timing' && url.searchParams.get('m')?.startsWith('resume-')) {
+      expect(url.pathname.length + url.search.length).toBeLessThanOrEqual(128);
+      phases.push(Object.fromEntries(url.searchParams));
+    }
   });
   await page.goto('/photos/#places');
   await expect(page.getByRole('heading', { name: 'Places' })).toBeVisible();
@@ -955,6 +969,16 @@ test('returning after a long background warms the connection once and reports it
   await expect.poll(() => resumes.length).toBe(1);
   expect(health).toHaveLength(1);
   expect(resumes).toEqual([{ m: 'resume', v: expect.stringMatching(/^\d+$/), page: 'places', f: '0' }]);
+  if (resourceTiming) {
+    await expect.poll(() => phases.length).toBe(2);
+    expect(phases).toEqual([
+      { m: 'resume-connect', v: expect.stringMatching(/^\d+$/), page: 'places', f: '0' },
+      { m: 'resume-headers', v: expect.stringMatching(/^\d+$/), page: 'places', f: '0' },
+    ]);
+  } else {
+    await page.waitForTimeout(100);
+    expect(phases).toEqual([]);
+  }
 
   // A stalled warm-up is credited to the page the person returned to, not the one shown when it finishes.
   let releaseHealth;
@@ -968,6 +992,7 @@ test('returning after a long background warms the connection once and reports it
   await expect.poll(() => resumes.length).toBe(2);
   expect(resumes[1]).toEqual({ m: 'resume', v: expect.stringMatching(/^\d+$/), page: 'places', f: '0' });
 });
+}
 
 test('timeline virtualizes rows, supports lightbox, albums, and settings', async ({ page }) => {
   const errors = [];

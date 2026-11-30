@@ -99,18 +99,22 @@ def test_client_timing_beacons_aggregate_separately_from_requests():
         "[2026-11-20T13:00:06+00:00] client-timing m=next-batch v=2300 page=face-check f=0 path=ts",
         "[2026-11-20T13:00:07+00:00] client-timing m=pair v=8200 page=duplicate-preview f=0 path=ts",
         "[2026-11-20T13:00:08+00:00] client-timing m=next-pair v=900 page=duplicate-conflicts f=0 path=lan",
+        "[2026-11-20T13:00:09+00:00] client-timing m=resume-connect v=5100 page=library f=0 path=ts",
+        "[2026-11-20T13:00:10+00:00] client-timing m=resume-headers v=120 page=library f=0 path=ts",
         TIMED.format(s=5, path="/photos/api/triage", size=100, ms="100", urt="0.090", lim="-"),
     ]
     result = aggregate([parse(line) for line in lines])
     assert result["requests"] == 1
     timing = result["client_timing"]
-    assert timing["beacons"] == 8 and timing["invalid"] == 1
+    assert timing["beacons"] == 10 and timing["invalid"] == 1
     assert timing["seconds"]["ts load library"]["n"] == 2 and timing["seconds"]["ts load library"]["max"] == 3.1
     assert timing["seconds"]["lan view people filtered"]["p50"] == 0.35
     assert timing["seconds"]["ts batch face-check"]["p50"] == 3.2
     assert timing["seconds"]["ts next-batch face-check"]["p50"] == 2.3
     assert timing["seconds"]["ts pair duplicate-preview"]["p50"] == 8.2
     assert timing["seconds"]["lan next-pair duplicate-conflicts"]["p50"] == 0.9
+    assert timing["seconds"]["ts resume-connect library"]["p50"] == 5.1
+    assert timing["seconds"]["ts resume-headers library"]["p50"] == 0.12
 
 
 def test_client_timing_log_uses_only_validated_values():
