@@ -670,7 +670,7 @@ test('junking a photo from its details removes it from the memory and fills its 
 
   // Like the library, Junk moves on to the next photo; the junked one cannot be stepped back to.
   await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(3));
-  await expect(page.getByText('Moved to junk. Local originals are retained for the grace period.')).toBeVisible();
+  await expect(page.getByText('Moved to junk', { exact: true })).toBeVisible();
   await page.keyboard.press('ArrowLeft');
   await expect(lightbox(page).getByRole('img', { name: /Photo taken/ })).toHaveAttribute('src', slide(1));
   await page.keyboard.press('ArrowRight');

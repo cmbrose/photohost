@@ -190,7 +190,7 @@ test('Junk in Photo details advances through the same album and only confirms sa
         await expect(viewer).toHaveCount(0);
         await expect(page.getByRole('heading', { name: 'No photos in this album' })).toBeVisible();
       }
-      await expect(toast).toContainText('Moved to junk');
+      await expect(toast).toHaveText('Moved to junk');
       await expect(toast).toBeInViewport({ ratio: 1 });
       if (id === 115) {
         await fitsPhone(page, '.lightbox-toolbar');

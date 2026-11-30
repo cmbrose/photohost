@@ -734,7 +734,7 @@
         } catch (e) {
           if (viewer === viewerVersion) { closeLightbox(); throw e; }
         } finally {
-          notify(junkNotice);
+          notify('Moved to junk');
         }
       });
     } finally {
