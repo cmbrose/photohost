@@ -273,7 +273,13 @@ def test_suggestions_offer_bounded_ready_memories_in_every_mode(client, library)
     for year in [2023, 2024, 2025]:
         for n in range(40):
             day = 1 + n % 7
-            tag(make(f"{year}-06-{day:02d}T12:00:00"), *people)
+            pid = make(f"{year}-06-{day:02d}T12:00:00")
+            tag(pid, people[n % 3])
+            if n % 4 == 0:
+                tag(pid, people[(n + 1) % 3])
+            if n == 0:
+                db.execute("INSERT INTO faces VALUES (?,?,.1,.1,.2,.3,.99,NULL,'test')", (pid, pid))
+                db.execute("INSERT INTO face_overrides VALUES (?,?)", (pid, people[0]))
     for who in [person("Hidden", hidden=1), person(None)]:
         tag(make("2025-06-04T12:00:00"), who)
     tag(make("2025-06-04T12:00:00", owner=2), person("Foreign", owner=2))
@@ -287,10 +293,14 @@ def test_suggestions_offer_bounded_ready_memories_in_every_mode(client, library)
             assert 1 <= len(card["previews"]) <= 4
             memory = get(client, **card["params"]).json()
             assert card["total_matches"] == memory["total_matches"]
-            assert {photo["id"] for photo in card["previews"]} <= set(ids(memory))
+            assert [photo["id"] for photo in card["previews"]] == spread(ids(memory), 4)
     assert [card["params"]["person_id"] for card in sections[0]["cards"]] == people
     assert [card["params"]["year"] for card in sections[2]["cards"]] == [2025, 2024, 2023]
     assert all(len(card["params"]["person_ids"]) == 2 for card in sections[3]["cards"])
+    db.execute("UPDATE people SET hidden=1 WHERE id=?", (people[0],))
+    refreshed = client.get(API + "/suggestions", params={"date": TODAY}).json()["sections"]
+    assert [card["params"]["person_id"] for card in refreshed[0]["cards"]] == people[1:]
+    assert [card["params"]["person_ids"] for card in refreshed[3]["cards"]] == [people[1:]]
     assert client.get(API + "/suggestions", params={"date": "2026-02-30"}).status_code == 422
 
 

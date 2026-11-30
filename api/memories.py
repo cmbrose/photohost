@@ -158,6 +158,20 @@ def register(app, database, current_user, photo_json):
         found = [tuple(row) for row in db.execute(sql, args)]
         return [row for row in found if row[2] == len(people)] if everyone else found
 
+    def suggestion_memberships(db, owner, top, bits):
+        if not bits:
+            return []
+        # v_photo_person is unique per (photo, person), so summing the three possible
+        # bits gives one membership mask per photo, even when both a face and a tag match.
+        values = ",".join("(?,?)" for _ in bits)
+        sql = (f"WITH chosen(person_id,bit) AS (VALUES {values}) "
+               "SELECT p.id,p.sort_at,sum(c.bit) FROM v_photo_person pp "
+               "JOIN chosen c ON c.person_id=pp.person_id JOIN people pe ON pe.id=pp.person_id "
+               f"JOIN photos p ON p.id=pp.photo_id WHERE pe.owner_id=? AND pe.hidden=0 AND {READY} "
+               "GROUP BY p.id ORDER BY p.sort_at,p.id")
+        args = [n for pair in bits.items() for n in pair] + [owner, owner, FLOOR, top]
+        return [tuple(row) for row in db.execute(sql, args)]
+
     def curate(db, owner, buckets, limit, edits=None):
         """Turn {key: (label, extra, candidates)} into response groups holding at most limit photos."""
         kept = set(edits.keep_ids) if edits else set()
@@ -210,7 +224,7 @@ def register(app, database, current_user, photo_json):
                     today=local_date(on_date), window_days=window_days, year=year, limit=limit)
 
     def selection(db, owner, mode, today, person_id=None, person_ids=(), match="any",
-                  window_days=3, year=None, limit=DEFAULT_LIMIT, edits=None):
+                  window_days=3, year=None, limit=DEFAULT_LIMIT, edits=None, suggestion_rows=None):
         top = ceiling(today)
         extra = {}
         if mode in ("person_years", "family"):
@@ -221,7 +235,8 @@ def register(app, database, current_user, photo_json):
             people = [named_person(db, owner, wanted_id) for wanted_id in wanted]
             names = [person["name"] for person in people]
             everyone = mode == "family" and match == "all" and len(people) > 1
-            found = candidates(db, owner, FLOOR, top, [person["id"] for person in people], everyone)
+            found = (suggestion_rows if suggestion_rows is not None else
+                     candidates(db, owner, FLOOR, top, wanted, everyone))
             buckets = regroup(found, 4, str)
             group_by = "year"
             if mode == "person_years":
@@ -272,7 +287,11 @@ def register(app, database, current_user, photo_json):
 
     @app.get(base + "/suggestions")
     def suggestions(db: DB, owner: Owner, on_date: str | None = Query(None, alias="date", pattern=r"^\d{4}-\d{2}-\d{2}$")):
-        today = local_date(on_date)
+        with db:
+            db.execute("BEGIN")
+            return suggestion_sections(db, owner, local_date(on_date))
+
+    def suggestion_sections(db, owner, today):
         people = [dict(row) for row in db.execute(
             "SELECT pe.id,pe.name,count(DISTINCT p.id) AS photo_count FROM people pe "
             "JOIN v_photo_person pp ON pp.person_id=pe.id JOIN photos p ON p.id=pp.photo_id "
@@ -290,11 +309,18 @@ def register(app, database, current_user, photo_json):
             "year_recap": [({"year": item["year"]}, None) for item in (past_years or years)[:3]],
             "family": [({"person_ids": ids, "match": "any"}, None) for ids in families if len(ids) >= 2],
         }
+        bits = {person["id"]: 1 << index for index, person in enumerate(people)}
+        memberships = suggestion_memberships(db, owner, ceiling(today), bits)
         sections = []
         for mode, choices in presets.items():
             cards = []
             for params, title in choices:
-                memory = selection(db, owner, mode, today, **params)
+                rows = None
+                if mode in ("person_years", "family"):
+                    ids = [params["person_id"]] if mode == "person_years" else params["person_ids"]
+                    mask = sum(bits[pid] for pid in ids)
+                    rows = ((pid, stamp, (members & mask).bit_count()) for pid, stamp, members in memberships if members & mask)
+                memory = selection(db, owner, mode, today, suggestion_rows=rows, **params)
                 if memory["shown"]:
                     cards.append({"title": title or memory["title"], "params": {"mode": mode, **params},
                                   "total_matches": memory["total_matches"],

@@ -110,6 +110,10 @@ and the page offers reset. Exclusions are never saved server-side. All requests
 send the viewer's local calendar date. See OpenAPI for parameters. Memories
 appears as `other` in page timing.
 
+The landing page resolves the suggested people and family cards together in
+one read snapshot. Their counts and previews use the same selection rules as
+an opened memory; nothing is cached between requests.
+
 Page-data GETs retry proxy 502/503 failures at roughly 1, 3 and 7 seconds
 after the first failure. API errors (including query timeouts), HTTP 504,
 network exceptions and writes are not replayed. Background status and
