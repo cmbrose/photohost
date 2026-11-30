@@ -285,6 +285,135 @@ test('detail Junk can cross the loaded page even when junk photos stay in the re
   }
 });
 
+test('single Triage photos retire on save, not on refresh', async ({ page, request }) => {
+  await page.setViewportSize({ width: 390, height: 667 });
+  const ids = [61, 62, 63];
+  const readPhotos = () => Promise.all(ids.map(async id => (await request.get(`/photos/api/photos/${id}`)).json()));
+  const initial = await readPhotos();
+  expect(initial.map(p => p.decision)).toEqual([null, null, null]);
+  const card = id => page.getByRole('button', { name: `Review photo ${id}`, exact: true });
+  const viewer = page.getByRole('dialog', { name: 'Photograph viewer' });
+  const action = name => viewer.getByRole('button', { name, exact: true });
+  const image = viewer.locator('.lightbox-image img');
+  const empty = page.getByRole('heading', { name: 'No photos to review' });
+  const writes = [], errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.on('response', r => {
+    if (r.url().includes('/photos/api/') && r.status() >= 400) errors.push([new URL(r.url()).pathname, r.status()]);
+    if (r.url().endsWith('/api/decisions') && r.ok()) writes.push(r.request().postDataJSON());
+  });
+  const save = async (control, status = 200) => {
+    const response = page.waitForResponse(r => r.url().endsWith('/api/decisions'));
+    await control.tap();
+    const result = await response;
+    expect(result.status()).toBe(status);
+    if (result.ok()) expect(await result.json()).toEqual({ updated: 1 });
+  };
+  await page.route('**/media/thumb/*/1600', route => route.continue({ url: route.request().url().replace(/1600$/, '256') }));
+  let release, reads = 0;
+  const held = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/triage', async route => {
+    const n = ++reads;
+    if (n === 2) await held;
+    if (n === 4) return route.fulfill({ status: 409, json: { detail: 'Could not refresh suggestions' } });
+    const items = n === 2 ? initial.slice(0, 2) : n === 3 ? initial.map(p => ({ ...p, junk_reason: 'Updated suggestions' }))
+      : (await readPhotos()).filter(p => !p.decision);
+    return route.fulfill({ json: { items, total: items.length, groups: {} } });
+  });
+  try {
+    await page.goto('/photos/#triage');
+    await card(61).tap();
+    await expect(image).toBeInViewport({ ratio: 1 });
+    for (const name of ['Keep', 'Junk']) {
+      await expect(action(name)).toBeInViewport({ ratio: 1 });
+      await touchTarget(action(name));
+    }
+    await fitsPhone(page, '.lightbox-toolbar');
+    await page.route('**/api/decisions', route => route.fulfill({ status: 409, json: { detail: 'Not saved' } }), { times: 1 });
+    await save(action('Keep'), 409);
+    await expect(viewer.getByRole('alert')).toHaveText('Not saved');
+    expect((await readPhotos())[0].decision).toBeNull();
+    await action('Close photograph').tap();
+    await card(61).tap();
+
+    await save(action('Keep'));
+    await expect.poll(() => reads).toBe(2);
+    await expect(viewer).toHaveCount(0);
+    await expect(card(61)).toHaveCount(0);
+    expect((await readPhotos()).map(p => p.decision)).toEqual(['keep', null, null]);
+    await card(62).tap();
+    await save(action('Junk'));
+    await expect(image).toHaveAttribute('src', initial[2].preview_url);
+    await expect(image).toBeInViewport({ ratio: 1 });
+    await action('Close photograph').tap();
+    await expect(page.getByRole('heading', { name: 'Updated suggestions' })).toBeVisible();
+    await page.getByRole('button', { name: 'Refresh', exact: true }).tap();
+    await expect(page.getByRole('alert')).toContainText('Could not refresh suggestions');
+    await expect(card(61)).toHaveCount(0);
+    await expect(card(62)).toHaveCount(0);
+    const older = page.waitForResponse(r => r.url().endsWith('/api/triage') && r.ok());
+    release();
+    await (await older).finished();
+    await card(63).tap();
+    await save(action('Keep'));
+    await expect(empty).toBeVisible();
+    await page.reload();
+    await expect(empty).toBeVisible();
+    await expect(page.locator('.review-image')).toHaveCount(0);
+    expect((await readPhotos()).map(p => p.decision)).toEqual(['keep', 'junk', 'keep']);
+    expect(writes).toEqual(ids.map((id, i) => ({ photo_ids: [id], decision: i === 1 ? 'junk' : 'keep' })));
+    expect(errors).toEqual([['/photos/api/decisions', 409], ['/photos/api/triage', 409]]);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: 'wait' });
+    await request.post('/photos/api/decisions', { data: { photo_ids: ids, decision: 'cleared' } });
+  }
+});
+
+test('a late detail response cannot reopen a retired single Triage photo', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 667 });
+  const [first, second] = await Promise.all([64, 65].map(async id => (await page.request.get(`/photos/api/photos/${id}`)).json()));
+  const writes = [];
+  let releaseKeep, releaseDetail;
+  const keep = new Promise(resolve => { releaseKeep = resolve; });
+  const detail = new Promise(resolve => { releaseDetail = resolve; });
+  await page.route('**/api/triage', route => {
+    const items = [first, second].filter(p => !writes.includes(p.id));
+    return route.fulfill({ json: { items, total: items.length, groups: {} } });
+  });
+  await page.route('**/api/decisions', async route => {
+    await keep;
+    writes.push(...route.request().postDataJSON().photo_ids);
+    await route.fulfill({ json: { updated: 1 } });
+  });
+  await page.route(`**/api/photos/${first.id}`, async route => {
+    await detail;
+    await route.continue();
+  });
+  try {
+    await page.goto('/photos/#triage');
+    const card = page.locator('article').filter({ has: page.getByAltText(`Review photo ${first.id}`) });
+    await card.getByRole('button', { name: 'Keep', exact: true }).tap();
+    await page.getByRole('button', { name: `Review photo ${second.id}`, exact: true }).tap();
+    const viewer = page.getByRole('dialog', { name: 'Photograph viewer' });
+    const previous = page.waitForRequest(`**/api/photos/${first.id}`);
+    await viewer.getByRole('button', { name: 'Previous photograph' }).tap();
+    await previous;
+    const refreshed = page.waitForResponse('**/api/triage');
+    releaseKeep();
+    await (await refreshed).finished();
+    const late = page.waitForResponse(`**/api/photos/${first.id}`);
+    releaseDetail();
+    await (await late).finished();
+    await viewer.getByRole('button', { name: 'Keep', exact: true }).tap();
+    await expect.poll(() => writes).toEqual([first.id, second.id]);
+    await expect(page.getByRole('heading', { name: 'No photos to review' })).toBeVisible();
+  } finally {
+    releaseKeep(); releaseDetail();
+    await page.unrouteAll({ behavior: 'wait' });
+  }
+});
+
 test('triage turns the same cached previews in the grid and viewer without changing decisions', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const photos = await Promise.all([1, 2].map(async id => (await page.request.get(`/photos/api/photos/${id}`)).json()));

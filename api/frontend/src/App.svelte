@@ -94,6 +94,7 @@
   let code = null;
   let groups = {};
   let groupSaving = false;
+  const retiredSingles = new Set();
   let triageSelectionOpen = false;
   $: if (!selected.size || page !== 'triage') triageSelectionOpen = false;
   let triageTurn = 'none';
@@ -510,7 +511,7 @@
       recentPages = [];
       history.replaceState({ ...state, photoHostTrail: recentPages }, '', url);
     }
-    if (next !== 'triage') triageTurn = 'none';
+    if (next !== 'triage') { triageTurn = 'none'; retiredSingles.clear(); }
     page = next;
     submittedQuery = route.query;
     mention = null;
@@ -588,7 +589,12 @@
       } else if (next === 'triage') {
         const result = await api('/triage');
         if (version !== pageVersion) return;
-        photos = result.items; groups = result.groups; total = result.total;
+        // Forget a local retirement once the latest queue response confirms the exit.
+        const stale = result.items.filter(p => p.group_id == null && retiredSingles.has(p.id));
+        retiredSingles.clear();
+        for (const p of stale) retiredSingles.add(p.id);
+        photos = result.items.filter(p => !retiredSingles.has(p.id));
+        groups = result.groups; total = result.total - stale.length;
       } else if (next === 'status') {
         const result = await api('/status');
         if (version !== pageVersion) return;
@@ -652,6 +658,8 @@
   async function showPhoto(id, groupId, version) {
     const next = await api(`/photos/${id}`);
     if (version !== viewerVersion) return;
+    // A previous/next request can outlive a grid decision while another photo stays open.
+    if (page === 'triage' && groupId === null && !photos.some(p => p.id === id && p.group_id == null)) return;
     detail = next;
     lightboxGroupId = groupId;
     lightboxError = ''; splitFaces = new Set();
@@ -715,7 +723,10 @@
     const back = lightboxReturn;
     let saved;
     try {
-      if (decision !== 'junk') { await decide([id], decision); return; }
+      if (decision !== 'junk' || (page === 'triage' && lightboxGroupId === null)) {
+        await decide([id], decision, decision === 'junk');
+        return;
+      }
       const before = viewerPhotos(), at = before.findIndex(p => p.id === id);
       if (back) back.saving = new Promise(resolve => { saved = resolve; });
       await perform(async () => {
@@ -751,12 +762,40 @@
       if (detail && document.activeElement === document.body) viewerNode?.focus({ preventScroll: true });
     }
   }
-  async function decide(ids, decision) {
+  async function refreshAfterSingleDecision(answered, advanceFrom) {
+    if (page !== 'triage') return;
+    for (const p of answered) retiredSingles.add(p.id);
+    const at = photos.findIndex(p => p.id === advanceFrom);
+    const successor = photos.slice(at + 1).find(p => p.group_id == null && !retiredSingles.has(p.id));
+    const remaining = photos.filter(p => !retiredSingles.has(p.id));
+    total -= photos.length - remaining.length;
+    photos = remaining;
+    const keepViewer = detail && !retiredSingles.has(detail.id);
+    const refresh = navigate(page, filter, placeRegion, keepViewer ? 'refresh-detail' : 'replace');
+    if (advanceFrom == null) return;
+    // Keep reviewing loaded photos without waiting for the queue to refill.
+    const next = successor ?? remaining.filter(p => p.group_id == null).at(-1);
+    if (next) await open(next);
+    else if (photos.length < total) {
+      const version = viewerVersion;
+      void refresh.then(() => {
+        const first = photos.find(p => p.group_id == null);
+        if (version === viewerVersion && first) return open(first);
+      });
+    }
+  }
+  async function decide(ids, decision, advance = false) {
+    const answered = page === 'triage' && decision !== 'cleared'
+      ? photos.filter(p => p.group_id == null && ids.includes(p.id)) : [];
+    const viewer = viewerVersion;
     await perform(async () => {
       await api('/decisions', { method: 'POST', body: { photo_ids: ids, decision } });
+      if (answered.length) {
+        return refreshAfterSingleDecision(answered, advance && viewer === viewerVersion ? ids[0] : null);
+      }
       closeLightbox();
       await navigate(page, filter);
-    }, decision === 'keep' ? 'Marked as kept' : decision === 'junk' ? junkNotice : 'Decision cleared');
+    }, decision === 'keep' ? 'Marked as kept' : decision === 'junk' ? (advance ? 'Moved to junk' : junkNotice) : 'Decision cleared');
   }
   async function restore(photo) {
     await perform(async () => {
@@ -1272,7 +1311,7 @@
           </section>
         {/each}
         {#each triageReasons as reason}
-          <section class="review-group"><div class="section-title"><h2>{reason}</h2></div><div class="review-grid">{#each photos.filter(p => p.group_id == null && (p.junk_reason || 'Needs review') === reason) as photo}<article class:review-selected={selected.has(photo.id)}><button class="review-image" data-turn={triageTurn} on:click={() => open(photo)}><img use:mediaImage={photo.thumbnail_url} alt={`Review photo ${photo.id}`} loading="lazy"/></button><label><input type="checkbox" checked={selected.has(photo.id)} on:change={() => select(photo.id)}/>Select · {Math.round((photo.junk_score || 0) * 100)}% confidence</label><div class="button-row"><button class="button small" on:click={() => decide([photo.id], 'keep')}>Keep</button><button class="button small danger" on:click={() => decide([photo.id], 'junk')}>Junk</button></div></article>{/each}</div></section>
+          <section class="review-group"><div class="section-title"><h2>{reason}</h2></div><div class="review-grid">{#each photos.filter(p => p.group_id == null && (p.junk_reason || 'Needs review') === reason) as photo (photo.id)}<article class:review-selected={selected.has(photo.id)}><button class="review-image" data-turn={triageTurn} on:click={() => open(photo)}><img use:mediaImage={photo.thumbnail_url} alt={`Review photo ${photo.id}`} loading="lazy"/></button><label><input type="checkbox" checked={selected.has(photo.id)} on:change={() => select(photo.id)}/>Select · {Math.round((photo.junk_score || 0) * 100)}% confidence</label><div class="button-row"><button class="button small" on:click={() => decide([photo.id], 'keep')}>Keep</button><button class="button small danger" on:click={() => decide([photo.id], 'junk')}>Junk</button></div></article>{/each}</div></section>
         {/each}
         {#if total > photos.length}<p class="muted">Showing the first {photos.length} of {total} review suggestions. More appear as these are reviewed.</p>{/if}
         {#if !photos.length && !loading && !error}<div class="empty-state"><h2>No photos to review</h2><button class="button subtle" on:click={() => navigate('status', { visibility: 'junk', _title: 'Junk photos' })}>Review junk</button></div>{/if}
