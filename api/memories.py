@@ -6,6 +6,7 @@ same library is asked the same question, and the response says how it was chosen
 """
 
 from calendar import month_name
+from collections import defaultdict, deque
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
@@ -18,6 +19,9 @@ MAX_PEOPLE = 8
 MAX_WINDOW_DAYS = 7
 MAX_EXCLUDED = 2000
 FIRST_YEAR = 1900  # Earlier dates are clock errors (0001-01-01), not memories.
+SIMILAR_BITS = 10
+RECENT_SHOTS = 12
+HASH_MASK = (1 << 64) - 1
 
 # Only photos with a known date taken can be placed in a year; sort_at falls back to the import
 # time, which would present a file imported today as a memory from today. Dates after the
@@ -74,6 +78,34 @@ def choose(candidates, slots):
         if len(chosen) == slots:
             break
     return sorted(chosen, key=lambda row: (row[1], row[0]))
+
+
+def varied_rows(rows, kept):
+    """Prefer one representative per burst, without suppressing a photo explicitly kept."""
+    pinned = defaultdict(list)
+    for pid, stamp, _, phash in rows:
+        if pid in kept and phash is not None:
+            pinned[stamp[:10]].append(phash)
+    result = []
+    recent = deque(maxlen=RECENT_SHOTS)
+    day = None
+    for row in rows:
+        pid, stamp, weight, phash = row
+        if stamp[:10] != day:
+            recent.clear()
+            day = stamp[:10]
+        if pid not in kept and phash is not None:
+            if any(((other ^ phash) & HASH_MASK).bit_count() <= SIMILAR_BITS for other in pinned.get(day, ())):
+                continue
+            match = next((i for i in reversed(recent)
+                          if ((result[i][3] ^ phash) & HASH_MASK).bit_count() <= SIMILAR_BITS), None)
+            if match is not None:
+                if weight > result[match][2]:
+                    result[match] = row
+                continue
+            recent.append(len(result))
+        result.append(row)
+    return sorted(result, key=lambda row: (row[1], row[0]))
 
 
 def anniversary(anchor, year):
@@ -154,7 +186,7 @@ def register(app, database, current_user, photo_json):
             weight = "w.n"
             args = [*people, owner]
         args += [owner, max(start, FLOOR), end]
-        sql = f"SELECT p.id,p.sort_at,{weight} FROM photos p{join} WHERE {READY} ORDER BY p.sort_at,p.id"
+        sql = f"SELECT p.id,p.sort_at,{weight},p.phash FROM photos p{join} WHERE {READY} ORDER BY p.sort_at,p.id"
         found = [tuple(row) for row in db.execute(sql, args)]
         return [row for row in found if row[2] == len(people)] if everyone else found
 
@@ -165,14 +197,14 @@ def register(app, database, current_user, photo_json):
         # bits gives one membership mask per photo, even when both a face and a tag match.
         values = ",".join("(?,?)" for _ in bits)
         sql = (f"WITH chosen(person_id,bit) AS (VALUES {values}) "
-               "SELECT p.id,p.sort_at,sum(c.bit) FROM v_photo_person pp "
+               "SELECT p.id,p.sort_at,sum(c.bit),p.phash FROM v_photo_person pp "
                "JOIN chosen c ON c.person_id=pp.person_id JOIN people pe ON pe.id=pp.person_id "
                f"JOIN photos p ON p.id=pp.photo_id WHERE pe.owner_id=? AND pe.hidden=0 AND {READY} "
                "GROUP BY p.id ORDER BY p.sort_at,p.id")
         args = [n for pair in bits.items() for n in pair] + [owner, owner, FLOOR, top]
         return [tuple(row) for row in db.execute(sql, args)]
 
-    def curate(db, owner, buckets, limit, edits=None):
+    def curate(db, owner, buckets, limit, edits=None, varied=True):
         """Turn {key: (label, extra, candidates)} into response groups holding at most limit photos."""
         kept = set(edits.keep_ids) if edits else set()
         excluded = set(edits.exclude_ids) if edits else set()
@@ -182,7 +214,8 @@ def register(app, database, current_user, photo_json):
         buckets = {key: (label, extra, [row for row in rows_ if row[0] not in excluded])
                    for key, (label, extra, rows_) in buckets.items()}
         pinned = {key: [row for row in value[2] if row[0] in kept] for key, value in buckets.items()}
-        available = {key: [row for row in value[2] if row[0] not in kept] for key, value in buckets.items()}
+        available = {key: [row for row in (varied_rows(value[2], kept) if varied else value[2]) if row[0] not in kept]
+                     for key, value in buckets.items()}
         quotas = allocate({key: len(rows_) for key, rows_ in available.items()}, limit - len(kept))
         picks = {key: sorted(pinned[key] + choose(available[key], quotas.get(key, 0)), key=lambda row: (row[1], row[0]))
                  for key in buckets if pinned[key] or quotas.get(key, 0)}
@@ -219,12 +252,13 @@ def register(app, database, current_user, photo_json):
         window_days: int = Query(3, ge=0, le=MAX_WINDOW_DAYS, description="on_this_day: days either side of the date to include."),
         year: int | None = Query(None, ge=FIRST_YEAR, le=9998, description="year_recap: the year; defaults to the latest complete year with photos."),
         limit: int = Query(DEFAULT_LIMIT, ge=1, le=MAX_LIMIT, description="Most photos to select."),
+        varied: bool = Query(True, description="Prefer visually distinct photos from the same day."),
     ):
         return dict(mode=mode, person_id=person_id, person_ids=person_ids, match=match,
-                    today=local_date(on_date), window_days=window_days, year=year, limit=limit)
+                    today=local_date(on_date), window_days=window_days, year=year, limit=limit, varied=varied)
 
     def selection(db, owner, mode, today, person_id=None, person_ids=(), match="any",
-                  window_days=3, year=None, limit=DEFAULT_LIMIT, edits=None, suggestion_rows=None):
+                  window_days=3, year=None, limit=DEFAULT_LIMIT, edits=None, suggestion_rows=None, varied=True):
         top = ceiling(today)
         extra = {}
         if mode in ("person_years", "family"):
@@ -272,7 +306,7 @@ def register(app, database, current_user, photo_json):
             note = "Photos from " + (str(chosen) if chosen is not None else "one year") \
                 + ", shared between its months and spread evenly through each."
             extra = {"year": chosen}
-        groups, matches, shown = curate(db, owner, buckets, limit, edits)
+        groups, matches, shown = curate(db, owner, buckets, limit, edits, varied)
         return {"mode": mode, "title": title, "note": note + f" Up to {limit} photos, oldest first.", "group_by": group_by,
                 "groups": groups, "total_matches": matches, "shown": shown, "limit": limit, "truncated": shown < matches, **extra}
 
@@ -319,7 +353,8 @@ def register(app, database, current_user, photo_json):
                 if mode in ("person_years", "family"):
                     ids = [params["person_id"]] if mode == "person_years" else params["person_ids"]
                     mask = sum(bits[pid] for pid in ids)
-                    rows = ((pid, stamp, (members & mask).bit_count()) for pid, stamp, members in memberships if members & mask)
+                    rows = ((pid, stamp, (members & mask).bit_count(), phash)
+                            for pid, stamp, members, phash in memberships if members & mask)
                 memory = selection(db, owner, mode, today, suggestion_rows=rows, **params)
                 if memory["shown"]:
                     cards.append({"title": title or memory["title"], "params": {"mode": mode, **params},

@@ -535,7 +535,7 @@ test('batch replacements preserve other photos, survive landing navigation, and 
   await expect(page.locator('.tile')).toHaveCount(4);
   expect(edits.at(-1)).toEqual({ keep_ids: [3, 4, 5], exclude_ids: [1, 2] });
   await expect(page.locator('.replacement-notice')).toHaveText('Removed 2 from this memory; added 1 replacement. No more matching photos are available to fill the gaps.');
-  await expect(page.getByText('Changes affect this memory only, not your library.', { exact: false })).toBeVisible();
+  await expect(page.getByText('Selection changes affect only this memory', { exact: false })).toBeVisible();
   await expect(page.getByRole('button', { name: /Open May 1, 2019/ })).toHaveCount(0);
   await expect(page.getByRole('button', { name: /Open June 1, 2019/ })).toHaveCount(0);
   await page.getByRole('button', { name: 'All memories', exact: true }).click();
@@ -564,6 +564,65 @@ const lightbox = page => page.getByRole('dialog', { name: 'Photograph viewer' })
 const slideshow = page => page.getByRole('dialog', { name: 'Slideshow: Alex through the years' });
 const replacement = items => ({ ...answer(new URLSearchParams({ mode: 'person_years', person_id: 7 })),
   groups: [group('all', 'All years', items)], shown: items.length, total_matches: items.length });
+
+test('phone adjusts the memory, then explicitly saves only the displayed photos', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const saves = [];
+  const edits = [];
+  let fail = true;
+  await page.route(/\/photos\/api\/memories\/replace\?/, route => {
+    const query = new URL(route.request().url()).searchParams;
+    const edit = route.request().postDataJSON();
+    edits.push({ size: query.get('limit'), varied: query.get('varied'), ...edit });
+    const pool = POOL.filter(p => !edit.exclude_ids.includes(p.id));
+    const items = pool.slice(0, Number(query.get('limit')));
+    return route.fulfill({ json: { ...replacement(items), total_matches: pool.length } });
+  });
+  await page.route('**/photos/api/albums', route => route.fulfill({ json: { items: [] } }));
+  await page.route('**/photos/api/albums/save-selection', route => {
+    saves.push(route.request().postDataJSON());
+    return route.fulfill(fail ? { status: 409, json: { detail: 'Destination changed.' } }
+      : { json: { id: 8, name: 'Highlights', added: 2, already_present: 1 } });
+  });
+  await open(page);
+  const size = page.getByRole('spinbutton', { name: 'Photo limit' });
+  const apply = page.getByRole('button', { name: 'Apply', exact: true });
+  await expect(size).toHaveValue('60');
+  await size.fill('201');
+  await apply.click();
+  expect(edits).toHaveLength(0);
+  await size.fill('2');
+  await apply.click();
+  await expect(page.locator('.tile')).toHaveCount(2);
+  await page.getByRole('button', { name: 'Select photos', exact: true }).click();
+  await page.locator('.tile').first().click();
+  await page.getByRole('button', { name: 'Remove & replace' }).click();
+  await expect(page.locator('.replacement-notice')).toBeVisible();
+  await size.fill('3');
+  await apply.click();
+  await expect(page.locator('.tile')).toHaveCount(3);
+  expect(edits.at(-1)).toEqual({ size: '3', varied: 'true', keep_ids: [2, 3], exclude_ids: [1] });
+  await page.getByLabel('Similar photos').selectOption({ label: 'Include similar shots' });
+  await apply.click();
+  await expect.poll(() => edits.at(-1).varied).toBe('false');
+  await page.getByRole('button', { name: 'All memories', exact: true }).click();
+  await page.getByRole('button', { name: 'Create your own: Person over time', exact: true }).click();
+  await expect(size).toHaveValue('3');
+  const picker = page.getByRole('dialog', { name: 'Save to album' });
+  const start = page.getByRole('button', { name: 'Save to album', exact: true });
+  await start.click();
+  await picker.getByRole('button', { name: 'Cancel' }).click();
+  expect(saves).toHaveLength(0);
+  await start.click();
+  await picker.getByLabel('Album name').fill('Highlights');
+  await picker.getByRole('button', { name: 'Save photos' }).click();
+  await expect(picker.getByRole('alert')).toContainText('Save not confirmed.');
+  fail = false;
+  await picker.getByRole('button', { name: 'Save photos' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Highlights: 2 added, 1 already in the album.' })).toBeVisible();
+  expect(saves).toEqual(Array(2).fill({ name: 'Highlights', create_if_missing: true, photo_ids: [2, 3, 4] }));
+  expect(await overflows(page)).toBe(false);
+});
 
 // Stands in for the Photo details response; `state.fail` makes it fail and `faces` labels photo 3.
 async function mockDetails(page, state = {}, faces = []) {

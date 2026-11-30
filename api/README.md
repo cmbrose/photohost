@@ -60,7 +60,7 @@ serving, and a bad file returns 503. Main adds entries when it deploys.
 photos; it is not a recommendation system. Each of four modes is a plain query
 over the owner's active, dated photos with ready previews, followed by an even,
 deterministic sample (the same question gives the same photos; nothing is
-learned, scored or shuffled, so near-duplicates can appear). Every mode shows as
+learned or shuffled). Every mode shows as
 a gallery grouped by year or month and as a slideshow (button, tiles, arrow
 keys, Space, swipe, Esc; the **Slideshow** button autoplays unless the device
 asks for reduced motion). In the slideshow, stepping slides the next photo in
@@ -92,6 +92,26 @@ explicitly. Nothing in the library is deleted or relabeled. Changes are kept
 when returning to the same selection from the landing page, but only until
 leaving the Memories page; **Reset selection** restores the original sample.
 Each selection can exclude up to 2,000 photos before it must be reset.
+
+Set **Photo limit** to 1–200 and **Apply**. Increasing the limit keeps the
+current photos; decreasing it resamples the memory. **Prefer variety** (on
+by default) compares available 64-bit perceptual hashes from the same local
+capture day, skipping shots within 10 differing bits of a recent representative
+(up to 12) or a pinned photo. Family selection favors the shot with more selected
+people. Photos without hashes remain eligible. This is a bounded heuristic, not
+junk detection: it never changes duplicate groups or decisions. It can return
+fewer photos than requested; the match count is before similarity filtering.
+Choose **Include similar shots** to turn it off. Changing the preference resamples;
+neither resizing nor changing it restores explicitly removed photos.
+
+**Save to album** takes the gallery's displayed photos, in slideshow order.
+Choose an existing album name or use/create an exact name, then **Save photos**.
+The destination is a unique name in your library, not a reusable album ID. If
+multiple albums have that name, choose another name or rename one in Albums. The atomic
+`POST /photos/api/albums/save-selection` adds only missing entries without
+reordering existing entries. If any photo is unavailable, none are added and
+no album is created. After a lost response, retrying an unchanged destination
+cannot duplicate entries. Closing the picker without saving writes nothing.
 
 The slideshow's **Photo details** button opens the shown photo in the same
 Photo details view as the library, where faces, categories and junk can be

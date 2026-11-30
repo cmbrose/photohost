@@ -528,6 +528,18 @@
               "title": "Limit"
             },
             "description": "Most photos to select."
+          },
+          {
+            "name": "varied",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Prefer visually distinct photos from the same day.",
+              "default": true,
+              "title": "Varied"
+            },
+            "description": "Prefer visually distinct photos from the same day."
           }
         ],
         "responses": {
@@ -689,6 +701,18 @@
               "title": "Limit"
             },
             "description": "Most photos to select."
+          },
+          {
+            "name": "varied",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Prefer visually distinct photos from the same day.",
+              "default": true,
+              "title": "Varied"
+            },
+            "description": "Prefer visually distinct photos from the same day."
           }
         ],
         "requestBody": {
@@ -3561,6 +3585,42 @@
         }
       }
     },
+    "/photos/api/albums/save-selection": {
+      "post": {
+        "summary": "Save Album Selection",
+        "operationId": "save_album_selection_photos_api_albums_save_selection_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AlbumSelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/photos/api/albums/{album_id}/order": {
       "put": {
         "summary": "Order Album",
@@ -4243,6 +4303,37 @@
           "direction"
         ],
         "title": "AlbumMove"
+      },
+      "AlbumSelection": {
+        "properties": {
+          "photo_ids": {
+            "items": {
+              "type": "integer"
+            },
+            "type": "array",
+            "maxItems": 500,
+            "minItems": 1,
+            "title": "Photo Ids"
+          },
+          "name": {
+            "type": "string",
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Name"
+          },
+          "create_if_missing": {
+            "type": "boolean",
+            "title": "Create If Missing",
+            "default": false
+          }
+        },
+        "additionalProperties": false,
+        "type": "object",
+        "required": [
+          "photo_ids",
+          "name"
+        ],
+        "title": "AlbumSelection"
       },
       "Answer": {
         "properties": {

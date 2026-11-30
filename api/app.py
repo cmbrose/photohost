@@ -237,6 +237,11 @@ class IDs(Input):
     photo_ids: list[int] = Field(min_length=1, max_length=500)
 
 
+class AlbumSelection(IDs):
+    name: str = Field(min_length=1, max_length=160)
+    create_if_missing: bool = False
+
+
 class Decision(IDs):
     decision: Literal["keep", "junk", "cleared"]
 
@@ -2279,11 +2284,37 @@ def create_app(*, db_path=None, store_root=None, sync_transport=None, text_encod
         with transaction(db):
             owned(db, "albums", album_id, owner)
             owned_photos(db, body.photo_ids, owner)
-            position = db.execute("SELECT coalesce(max(position),-1)+1 FROM album_photos WHERE album_id=?", (album_id,)).fetchone()[0]
-            for photo_id in unique_ids(body.photo_ids):
-                db.execute("INSERT OR IGNORE INTO album_photos VALUES (?,?,?)", (album_id, photo_id, position))
-                position += 1
+            append_album_photos(db, album_id, unique_ids(body.photo_ids))
         return {"id": album_id}
+
+    def append_album_photos(db, album_id, ids):
+        position = db.execute("SELECT coalesce(max(position),-1)+1 FROM album_photos WHERE album_id=?", (album_id,)).fetchone()[0]
+        before = position
+        for pid in ids:
+            position += db.execute("INSERT INTO album_photos VALUES (?,?,?) ON CONFLICT(album_id,photo_id) DO NOTHING",
+                                   (album_id, pid, position)).rowcount
+        return position - before
+
+    @app.post(API + "/albums/save-selection")
+    def save_album_selection(body: AlbumSelection, db: DB, owner: Owner):
+        ids = unique_ids(body.photo_ids)
+        name = body.name
+        with transaction(db):
+            count = db.execute(f"SELECT count(*) FROM photos WHERE owner_id=? AND visibility='active' "
+                               f"AND thumbs_ready_at IS NOT NULL AND id IN ({marks(ids)})", (owner, *ids)).fetchone()[0]
+            if count != len(ids):
+                raise HTTPException(409, "Some photos are no longer available. No photos were added.")
+            matches = db.execute("SELECT id FROM albums WHERE owner_id=? AND name=? LIMIT 2", (owner, name)).fetchall()
+            if len(matches) > 1:
+                raise HTTPException(409, "More than one album has that name. Choose a unique album name.")
+            if matches:
+                album_id = matches[0][0]
+            elif body.create_if_missing:
+                album_id = db.execute("INSERT INTO albums(owner_id,name,created_at) VALUES (?,?,?)", (owner, name, utcnow())).lastrowid
+            else:
+                raise HTTPException(409, "No album has that name now. Choose another destination.")
+            added = append_album_photos(db, album_id, ids)
+        return {"id": album_id, "name": name, "added": added, "already_present": len(ids) - added}
 
     @app.delete(API + "/albums/{album_id}/photos")
     def remove_album_photos(album_id: int, body: IDs, db: DB, owner: Owner):

@@ -266,6 +266,58 @@ def test_family_ignores_hidden_people_and_other_owners(client, library):
     assert ids(get(client, mode="family", person_ids=[mum]).json()) == [shared]
 
 
+def test_variety_preserves_scope_counts_family_priority_and_pins(client, library):
+    _, _, db = library
+    photo, person, tag = (db.helpers[key] for key in ("photo", "person", "tag"))
+    people = [person("Alex"), person("Sam")]
+    # First two differ in ten bits (including sign), third is eleven from either.
+    burst = [photo(f"2025-06-04T10:0{i}:00") for i in range(5)]
+    another_day = photo("2025-06-05T10:00:00")
+    for pid, phash in zip([*burst, another_day], [0, -(1 << 63) + 511, 2047 << 16, None, None, 0]):
+        db.execute("UPDATE photos SET phash=? WHERE id=?", (phash, pid))
+        tag(pid, people[0])
+    tag(burst[1], people[1])
+    db.execute("UPDATE photos SET decision='keep' WHERE id=?", (burst[0],))
+    db.execute("INSERT INTO dup_group_members VALUES (?,?,1)", (burst[0], burst[0]))
+    def snapshot():
+        return [[tuple(r) for r in db.execute(f"SELECT * FROM {table} ORDER BY 1")]
+                for table in ("photos", "dup_group_members", "junk_decision_log")]
+    before = snapshot()
+    params = dict(mode="family", person_ids=people, date=TODAY)
+    body = get(client, **params).json()
+    assert ids(body) == [*burst[1:], another_day] and body["total_matches"] == 6
+    assert ids(get(client, **params, varied=False).json()) == [*burst, another_day]
+    cards = client.get(API + "/suggestions", params={"date": TODAY}).json()["sections"][-1]["cards"]
+    assert [p["id"] for p in cards[0]["previews"]] == spread(ids(body), 4)
+    edit = lambda keep, exclude: client.post(API + "/replace", params=params, json={"keep_ids": keep, "exclude_ids": exclude}).json()
+    assert ids(edit(burst[:1], [])) == [burst[0], *burst[2:], another_day]
+    assert ids(edit(burst[:2], [])) == [*burst, another_day]
+    assert ids(edit([], [burst[1]])) == [burst[0], *burst[2:], another_day]
+    assert snapshot() == before
+
+
+def test_album_save_is_atomic_ordered_and_safe_to_repeat(client, library):
+    _, _, db = library
+    photo = db.helpers["photo"]
+    first, second, third = [photo(TODAY) for _ in range(3)]
+    path = "/photos/api/albums/save-selection"
+    def save(ids, **destination):
+        return client.post(path, json={"photo_ids": ids, **destination})
+    for bad in [9999, photo(TODAY, owner=2), photo(TODAY, junk=True), photo(TODAY, ready=False)]:
+        assert save([second, bad], name="New album", create_if_missing=True).status_code == 409
+    assert db.execute("SELECT COUNT(*) FROM albums").fetchone()[0] == 0
+    first_save = save([second, first, second], name="  Summer  ", create_if_missing=True).json()
+    album_id = first_save["id"]
+    assert first_save == dict(id=album_id, name="Summer", added=2, already_present=0)
+    assert save([second, first], name="Summer").json() == {**first_save, "added": 0, "already_present": 2}
+    db.execute("INSERT INTO albums(owner_id,name,created_at) VALUES (2,'Summer','later')")
+    assert save([third, second], name="Summer").json() == {**first_save, "added": 1, "already_present": 1}
+    db.execute("INSERT INTO albums(owner_id,name,created_at) VALUES (1,'Summer','later')")
+    assert save([third], name="Summer", create_if_missing=True).status_code == 409
+    assert save([third], name="Stale name").status_code == 409
+    assert [r[0] for r in db.execute("SELECT photo_id FROM album_photos WHERE album_id=? ORDER BY position", (album_id,))] == [second, first, third]
+
+
 def test_suggestions_offer_bounded_ready_memories_in_every_mode(client, library):
     _, _, db = library
     make, person, tag = (db.helpers[name] for name in ("photo", "person", "tag"))

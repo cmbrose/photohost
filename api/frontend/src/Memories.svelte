@@ -2,6 +2,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import Icon from './Icon.svelte';
   import MemorySuggestions from './MemorySuggestions.svelte';
+  import MemoryAlbum from './MemoryAlbum.svelte';
   import { arrive, present, settle, transitionTime } from './imageLayers.js';
   import { mediaImage } from './mediaImage.js';
   import { MAX_FAMILY, MODES, SPEEDS, caption, emptyHelp, layout, localDate, memoryQuery, step } from './memories.js';
@@ -51,6 +52,15 @@
   let opening = false;
   let detailsError = '';
   let destroyed = false;
+  let defaultLimit = 60;
+  let limit = 60;
+  let maxLimit = 200;
+  let countInput = 60;
+  let varied = true;
+  let varietyInput = true;
+  let countError = '';
+  let albumIds = null;
+  let albumNotice = '';
 
   $: shown = result ? layout(result.groups) : { groups: [], slides: [] };
   $: slides = shown.slides;
@@ -71,6 +81,8 @@
       years = options.years;
       year = options.default_year;
       maxExcluded = options.max_excluded ?? 2000;
+      maxLimit = options.max_limit;
+      defaultLimit = options.default_limit;
       people = list.items.filter(person => person.name && person.photo_count > 0);
       personId = [...people].sort((a, b) => b.photo_count - a.photo_count)[0]?.person_id ?? null;
       if (personId == null) mode = 'on_this_day';
@@ -99,6 +111,9 @@
     excluded = [];
     replacing = false;
     activeQuery = query;
+    limit = countInput = defaultLimit;
+    varied = varietyInput = true;
+    countError = albumNotice = '';
     busy = Boolean(query);
     closeShow();
     if (!query) return;
@@ -107,6 +122,8 @@
       result = cached.result;
       excluded = cached.excluded;
       notice = cached.notice;
+      limit = countInput = cached.limit;
+      varied = varietyInput = cached.varied;
       busy = false;
       return;
     }
@@ -165,6 +182,7 @@
     const mine = ++sequence;
     replacing = true;
     replacementError = '';
+    albumNotice = '';
     notice = '';
     try {
       const loaded = await refill(keep, nextExcluded);
@@ -182,8 +200,28 @@
     }
   }
 
-  function refill(keep, banned) {
-    return request(`/memories/replace?${activeQuery}`, { method: 'POST', body: { keep_ids: keep, exclude_ids: banned } });
+  function refill(keep, banned, size = limit, diversity = varied) {
+    return request(`/memories/replace?${activeQuery}&limit=${size}&varied=${diversity}`, { method: 'POST', body: { keep_ids: keep, exclude_ids: banned } });
+  }
+
+  async function resize() {
+    if (!result || replacing || !Number.isInteger(countInput) || countInput < 1 || countInput > maxLimit) return;
+    const mine = ++sequence;
+    const size = countInput, diversity = varietyInput;
+    const keep = size >= limit && diversity === varied ? slides.map(photo => photo.id) : [];
+    replacing = true;
+    countError = '';
+    try {
+      const loaded = await refill(keep, excluded, size, diversity);
+      if (mine !== sequence) return;
+      result = loaded;
+      limit = size;
+      varied = diversity;
+      notice = albumNotice = replacementError = '';
+      cancelSelection();
+      remember(activeQuery);
+    } catch (e) { if (mine === sequence) countError = `Selection unchanged. ${e.message}`; }
+    finally { if (mine === sequence) replacing = false; }
   }
 
   function replacementNotice(removed, added, short) {
@@ -253,7 +291,7 @@
   }
 
   function remember(query) {
-    memories = new Map(memories).set(query, { result, excluded, notice });
+    memories = new Map(memories).set(query, { result, excluded, notice, limit, varied });
   }
 
   async function openShow(start, play) {
@@ -425,7 +463,17 @@
           </select>
         </label>
       {/if}
-      <p class="hint">Early version: photos are picked evenly through time, not by quality, so near-duplicates can appear. Undated photos are left out.</p>
+      {#if result}
+        <form class="size-controls" on:submit|preventDefault={resize}>
+          <label class="field">Photo limit<input type="number" min="1" max={maxLimit} required step="1" bind:value={countInput} disabled={replacing}/></label>
+          <label class="field">Similar photos<select bind:value={varietyInput} disabled={replacing}>
+            <option value={true}>Prefer variety</option><option value={false}>Include similar shots</option>
+          </select></label>
+          <button class="button" disabled={replacing || (countInput === limit && varietyInput === varied)}>Apply</button>
+        </form>
+        {#if countError}<p class="error-banner" role="alert">{countError}</p>{/if}
+      {/if}
+      <p class="hint">Photos are spread through time. Prefer variety skips similar shots from the same day. Undated photos are left out.</p>
     </section>
 
     {#if error}
@@ -445,7 +493,7 @@
             </p>
           </div>
           {#if slides.length}
-            <button type="button" class="button primary play" on:click={() => openShow(0, true)}><Icon name="play" size={16}/>Slideshow</button>
+            <button type="button" class="button primary play" disabled={replacing} on:click={() => openShow(0, true)}><Icon name="play" size={16}/>Slideshow</button>
           {/if}
         </div>
         <div class="selection-tools" aria-label="Edit this memory">
@@ -456,15 +504,17 @@
             </button>
             <button type="button" class="button" disabled={replacing} on:click={cancelSelection}>Cancel</button>
           {:else if slides.length}
-            <button type="button" class="button" on:click={() => selecting = true}>Select photos</button>
+            <button type="button" class="button" disabled={replacing} on:click={() => selecting = true}>Select photos</button>
+            <button type="button" class="button" disabled={replacing} on:click={() => { albumNotice = ''; albumIds = slides.map(photo => photo.id); }}>Save to album</button>
           {/if}
-          {#if excluded.length || replacementError}
+          {#if excluded.length || replacementError || countError || limit !== defaultLimit || !varied}
             <button type="button" class="button" disabled={replacing} on:click={resetSelection}>Reset selection</button>
           {/if}
-          <p class="hint">Changes affect this memory only, not your library. They last while the Memories page stays open.</p>
+          <p class="hint">Selection changes affect only this memory while Memories stays open. Saved albums stay in your library.</p>
         </div>
         {#if replacementError}<p class="error-banner" role="alert">{replacementError} Select Remove &amp; replace to retry, or reset the selection.</p>{/if}
         {#if notice}<p class="replacement-notice" role="status">{notice}</p>{/if}
+        {#if albumNotice}<p role="status">{albumNotice}</p>{/if}
         {#each shown.groups as group (group.key)}
           <section class="group" aria-label={group.label}>
             <div class="group-heading"><h3>{group.label}</h3><span>{group.shown === group.total ? group.total : `${group.shown} of ${group.total}`}</span></div>
@@ -490,6 +540,10 @@
     {/if}
   {/if}
 </div>
+
+{#if albumIds}
+  <MemoryAlbum {request} ids={albumIds} title={result.title} finish={message => { albumIds = null; albumNotice = message; }}/>
+{/if}
 
 <dialog bind:this={player} class="show" aria-label={result ? `Slideshow: ${result.title}` : 'Slideshow'} on:close={() => { if (!player.open) closeShow(); }}>
   {#if current}
@@ -540,6 +594,9 @@
   .selection-check { position: absolute; right: 6px; top: 6px; display: grid; place-items: center; border-radius: 50%; width: 32px; height: 32px; background: #fff; color: #3a5433; }
   .tile.selected .selection-check { background: #3a5433; color: #fff; }
   .controls { display: flex; flex-direction: column; gap: 14px; }
+  .size-controls { display: flex; align-items: end; gap: 8px; flex-wrap: wrap; }
+  .size-controls input { width: 85px; min-height: 44px; font-size: 16px; }
+  .size-controls button { min-height: 44px; }
   .modes { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
   .mode { min-height: 44px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: 13px; font-weight: 550; }
   .mode[aria-pressed="true"] { background: #4b6543; border-color: #4b6543; color: #fff; }
