@@ -226,17 +226,24 @@ def hash_file(path):
     return digest.hexdigest()
 
 
-def database_originals(path):
-    db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+def database_originals(path, *, read_rows=None):
+    query = "SELECT sha256, ext, bytes FROM photos WHERE original_state = 'present'"
+    db = None
     try:
-        return {f"{sha}.{ext}": size for sha, ext, size in
-                db.execute("SELECT sha256, ext, bytes FROM photos WHERE original_state = 'present'")}
+        if read_rows is None:
+            db = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30)
+            rows = db.execute(query)
+        else:
+            rows = read_rows(path, query)
+        return {f"{sha}.{ext}": size for sha, ext, size in rows}
     finally:
-        db.close()
+        if db is not None:
+            db.close()
 
 
 def verify(destination, *, source=None, database=None, workers=4, rehash=True, names=None,
-           capture=None, retained=None, report=lambda line: None, progress_seconds=30):
+           capture=None, retained=None, report=lambda line: None, progress_seconds=30,
+           database_read_rows=None):
     """``names`` (from ``copy --manifest``) limits the re-hash to files written since the last full one."""
     started = time.monotonic()
     audit = capture is not None or retained is not None
@@ -261,7 +268,7 @@ def verify(destination, *, source=None, database=None, workers=4, rehash=True, n
         problems["size_differs_from_source"] += sorted(n for n in set(origin) & set(found) if origin[n] != found[n])
         notes["extra_vs_source"] = sorted(set(found) - set(origin))
     if database is not None:
-        wanted = database_originals(database)
+        wanted = database_originals(database, read_rows=database_read_rows)
         problems["database_missing"] = sorted(set(wanted) - set(found))
         problems["database_size_differs"] = sorted(n for n in set(wanted) & set(found) if wanted[n] != found[n])
         notes["extra_vs_database"] = sorted(set(found) - set(wanted))
@@ -302,7 +309,8 @@ def verify(destination, *, source=None, database=None, workers=4, rehash=True, n
         # A concurrent ingest/purge can make a correct comparison stale during a long hash pass.
         unknown_after = []
         if (scan(destination, unexpected=unknown_after, external=True) != found
-                or scan(source, unexpected=unknown_after) != origin or unknown_after or database_originals(database) != wanted):
+                or scan(source, unexpected=unknown_after) != origin or unknown_after
+                or database_originals(database, read_rows=database_read_rows) != wanted):
             problems["inventory_changed_during_hash"] = ["retry"]
     if capture is not None and not any(problems.values()):
         Path(capture).write_text("".join(n + "\n" for n in sorted(origin)), encoding="ascii")

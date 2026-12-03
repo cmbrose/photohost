@@ -31,7 +31,7 @@ import re
 import sys
 import time
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 SCHEMA = "photohost-release-record/1"
 HEX = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -102,10 +102,20 @@ def key(value, name):
     return value
 
 
-def evidence(value):
+def evidence(value, work_root=None):
     value = text(value, "evidence", 300)
-    if ".." in re.split(r"[\\/]", value) or not EVIDENCE.match(value):
-        refuse("evidence must point into D:\\PhotoHost\\work (or /mnt/d/PhotoHost/work), git:<sha> or repo:<path>; "
+    native = False
+    if work_root is not None:
+        root = PurePosixPath(work_root)
+        if (not root.is_absolute() or len(root.parts) < 4 or root.name != "work"
+                or str(root) != work_root or ".." in root.parts):
+            refuse("invalid native work-root context")
+        path = PurePosixPath(value)
+        native = (path != root and path.is_relative_to(root) and str(path) == value
+                  and not re.search(r"\s|\\", value))
+    if ".." in re.split(r"[\\/]", value) or not (native or EVIDENCE.match(value)):
+        refuse("evidence must point into the validated native work root, D:\\PhotoHost\\work "
+               "(or /mnt/d/PhotoHost/work), git:<sha> or repo:<path>; "
                "agent data never goes on C:")
     return value
 
@@ -149,9 +159,13 @@ def suggestion(value):
 
 
 class Store:
-    def __init__(self, root, verified, marker):
+    def __init__(self, root, verified, marker, work_root=None):
         self.root, self.verified, self.marker = Path(root), Path(verified), Path(marker)
         self.dir = self.root / "candidates"
+        self.work_root = work_root
+
+    def evidence(self, value):
+        return evidence(value, self.work_root)
 
     def path(self, commit):
         return self.dir / f"{digest(commit, 'commit')}.json"
@@ -355,7 +369,7 @@ def cmd_open(store, req):
         "findings": {}, "verification": [], "notifications": {}, "events": [],
     }
     touch(record, req, "open", inherited_from=inherited["candidate"]["commit"] if inherited else None)
-    apply_fields(record, data)
+    apply_fields(record, data, store.evidence)
     store.write(record)
     repair_supersession(store, record, req)
     return result("created", record)
@@ -377,9 +391,9 @@ def repair_supersession(store, record, req):
         store.write(older)
 
 
-def apply_fields(record, data):
+def apply_fields(record, data, evidence_parser=evidence):
     parsers = {"owner": lambda v: text(v, "owner", 100), "contributors": contributors, "maintenance": maintenance,
-               "risk": lambda v: text(v, "risk"), "rollback": lambda v: text(v, "rollback"), "evidence": evidence,
+               "risk": lambda v: text(v, "risk"), "rollback": lambda v: text(v, "rollback"), "evidence": evidence_parser,
                "post_check": post_check, "reply": lambda v: text(v, "reply", 800)}
     for name in MUTABLE:
         if name in data and data[name] is not None:
@@ -395,7 +409,7 @@ def cmd_update(store, req):
         refuse(f"cannot update {sorted(unknown)}; identity, gates and Suggestion keys are fixed by the commit")
     if "expected_revision" in data and data["expected_revision"] != record["revision"]:
         refuse("the record changed since it was read; reread and retry", revision=record["revision"])
-    apply_fields(record, data)
+    apply_fields(record, data, store.evidence)
     touch(record, req, "update", fields=sorted(set(data) & set(MUTABLE)))
     store.write(record)
     return result("updated", record)
@@ -560,7 +574,7 @@ def cmd_observe(store, req):
     record = needs_record(store, req)
     data = req.get("input") or {}
     entry = {"key": key(data.get("key"), "key"), "kind": data.get("kind"), "result": data.get("result"),
-             "evidence": evidence(data.get("evidence")), "by": req["actor"]}
+             "evidence": store.evidence(data.get("evidence")), "by": req["actor"]}
     if entry["kind"] not in ("candidate", "deployed", "natural") or entry["result"] not in ("passed", "failed", "inconclusive"):
         refuse("observation kind must be candidate|deployed|natural and result passed|failed|inconclusive")
     if entry["kind"] != "candidate" and not record.get("deployed"):
@@ -654,9 +668,10 @@ def router_message(store, record, kind, result_key):
 def main_message(store, record, result_key):
     """One line and a pointer: main reads the record for the rest, so nothing here repeats history or test logs."""
     commit, revises = record["candidate"]["commit"], record["revises"]
+    show = (f"python3 deploy/linux.py release show --role main --actor main --rev {commit}" if store.work_root
+            else f".\\deploy\\Invoke-PhotoHostRelease.ps1 show -Role main -Actor main -Rev {commit}")
     text_ = (f"{record['owner']}: candidate {commit} (tree {record['candidate']['tree'][:12]}) is deploy-ready, "
-             f"maintenance {record['maintenance']['required']}. Record: .\\deploy\\Invoke-PhotoHostRelease.ps1 show "
-             f"-Role main -Actor main -Rev {commit}")
+             f"maintenance {record['maintenance']['required']}. Record: {show}")
     if revises:
         text_ += f" It revises {revises[:12]}."
     message = {"to": "main", "result_key": result_key, "commit": commit, "tree": record["candidate"]["tree"],
@@ -795,7 +810,7 @@ COMMANDS = {
 READ_ONLY = {"show", "list"}
 
 
-def execute(root, request, verified="/verified", marker="/deployed-commit", timeout=30):
+def execute(root, request, verified="/verified", marker="/deployed-commit", timeout=30, *, work_root=None):
     command, role = request.get("command"), request.get("role")
     if command not in COMMANDS:
         return 2, {"ok": False, "error": f"unknown command {command!r}"}
@@ -806,7 +821,7 @@ def execute(root, request, verified="/verified", marker="/deployed-commit", time
         request["actor"] = text(request.get("actor"), "actor", 100)
         fd = lock(Path(root), timeout)
         try:
-            store = Store(root, verified, marker)
+            store = Store(root, verified, marker, work_root)
             return 0, replay(store, request) or COMMANDS[command](store, request)
         finally:
             os.close(fd)
@@ -821,6 +836,7 @@ def main(argv=None):
     parser.add_argument("--root", default="/records")
     parser.add_argument("--verified-root", default="/verified")
     parser.add_argument("--deployed-marker", default="/deployed-commit")
+    parser.add_argument("--work-root", help="native wrapper's validated host work root (evidence context only)")
     parser.add_argument("--b64", action="store_true", help="the request on stdin is base64 (the PowerShell wrapper uses this)")
     args = parser.parse_args(argv)
     raw = sys.stdin.read()
@@ -833,7 +849,8 @@ def main(argv=None):
         return 2
     try:
         timeout = float(os.environ.get("PHOTOHOST_RELEASE_LOCK_TIMEOUT", "30"))
-        code, response = execute(args.root, request, args.verified_root, args.deployed_marker, timeout)
+        code, response = execute(args.root, request, args.verified_root, args.deployed_marker, timeout,
+                                 work_root=args.work_root)
     except Refused as error:
         code, response = 1, {"ok": False, "error": str(error), **error.extra}
     sys.stdout.write(json.dumps(response, indent=2) + "\n")

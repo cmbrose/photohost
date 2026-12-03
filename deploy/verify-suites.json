@@ -1,0 +1,36 @@
+{
+  "runner": [
+    "deploy/PhotoHostVerify.ps1",
+    "deploy/Test-PhotoHostTree.ps1",
+    "deploy/verify.sh",
+    "deploy/pytest_shard.py",
+    "deploy/PhotoHostAdmission.ps1",
+    "deploy/PhotoHostWindow.ps1",
+    "deploy/PhotoHostStorage.ps1",
+    "deploy/PhotoHostRelease.ps1",
+    ".github/skills/automated-improvement-agent/SKILL.md",
+    "api/suggestion-router.md",
+    "deploy/verify-suites.json",
+    "deploy/verify_inputs.py",
+    "deploy/linux.py",
+    "deploy/linux_host.py",
+    "deploy/linux-adapter.sh",
+    "deploy/Dockerfile.verify",
+    "requirements-test.lock"
+  ],
+  "suites": {
+    "python": {
+      "Image": "photohost-duplicate-eval-test:latest",
+      "CompilerImage": "node:22@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb",
+      "Exclude": "\\.md$|^\\.github/|^api/frontend/|^api/changelog\\.json$|^deploy/(?!(?:Stop-PhotoHost|Set-PhotoHostMaintenance|Start-PhotoHost|Start-PhotoHostOnBoot)\\.ps1$)[^/]+\\.ps1$"
+    },
+    "browser": {
+      "Image": "photohost-contribution-browser:latest",
+      "Exclude": "\\.md$|^\\.git(?!hub/extensions/(health-incidents|suggestion-router)/)|^worker/|^sync/|^tests/|^fixtures/|^api/tests/test_|^api/changelog\\.json$|^deploy/(?!nginx\\.conf$|bridge-admission(?:\\.test)?\\.mjs$|maintenance/public/)|^Dockerfile$|^compose\\.yml$|^Makefile$|^requirements|^\\.env\\.example$|^conftest\\.py$"
+    },
+    "changelog": {
+      "Image": "photohost-duplicate-eval-test:latest",
+      "Include": "^api/__init__\\.py$|^api/changelog\\.(json|py)$|^api/tests/test_changelog\\.py$|^conftest\\.py$|^pyproject\\.toml$"
+    }
+  }
+}

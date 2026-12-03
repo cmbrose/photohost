@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -382,6 +383,131 @@ def test_recovery_completes_interrupted_unlink_and_redownloads_missing_present_f
         db.execute("UPDATE photos SET original_state='present',decision='keep'")
     assert service_for(library, handler).run_once()
     assert target.read_bytes() == CONTENT
+
+
+def migration_library(library, count=3):
+    _, _, db = library
+    content = {}
+    with transaction(db):
+        db.execute("UPDATE sources SET delta_token='saved-delta',phase='live',items_seen=900")
+        for index in range(count):
+            body = CONTENT + str(index).encode()
+            digest = hashlib.sha256(body).hexdigest()
+            photo = db.execute(
+                """INSERT INTO photos(owner_id,sha256,ext,bytes,ingested_at,decision,decided_at)
+                VALUES(1,?,'jpg',?,'2026-01-01T00:00:00Z',?,'2026-01-02T00:00:00Z')""",
+                (digest, len(body), "junk" if index == 0 else "keep"),
+            ).lastrowid
+            item = f"saved-{index}"
+            content[item] = body
+            db.execute(
+                """INSERT INTO source_items(source_id,drive_item_id,path,name,photo_id,first_seen_at)
+                VALUES(1,?,'/Pictures','fixture.jpg',?,'2026-01-01T00:00:00Z')""", (item, photo))
+        db.execute("INSERT INTO people(id,owner_id,name,created_at) VALUES(81,1,'Fixture person','2026-01-01')")
+        db.execute("""INSERT INTO faces(id,photo_id,x,y,w,h,det_score,model_version)
+                   VALUES(93,1,0.1,0.1,0.5,0.5,0.99,'preserved-model')""")
+        db.execute("INSERT INTO vec_faces(face_id,embedding) VALUES(93,?)",
+                   (struct.pack("512f", 1.0, *([0.0] * 511)),))
+        db.execute("INSERT INTO face_labels VALUES(93,81,'2026-01-02',1)")
+        db.execute("INSERT INTO face_overrides VALUES(93,81)")
+        db.execute("INSERT INTO albums VALUES(12,1,'Saved album',1,'2026-01-02')")
+        db.execute("INSERT INTO album_photos VALUES(12,1,1)")
+    return content
+
+
+def migration_decisions(db):
+    return {table: [tuple(row) for row in db.execute(f"SELECT * FROM {table}")]
+            for table in ("sources", "source_items", "faces", "vec_faces", "people", "face_labels",
+                          "face_overrides", "albums", "album_photos", "settings")}
+
+
+def test_rehydration_of_empty_store_preserves_ids_faces_decisions_and_delta(library):
+    _, _, db = library
+    content = migration_library(library, 120)
+    with transaction(db):
+        db.execute("UPDATE photos SET original_state='purged',purged_at='2026-01-03' WHERE id=120")
+    before = migration_decisions(db)
+    photos = [tuple(row) for row in db.execute("SELECT * FROM photos")]
+    requested = []
+
+    def handler(request):
+        assert request.method == "GET" and request.url.path.endswith("/content")
+        item = request.url.path.split("/")[-2]
+        requested.append(item)
+        return httpx.Response(200, content=content[item])
+
+    service = service_for(library, handler)
+    result = service.rehydrate_originals()
+    assert result == {"restored": 119, "failed_restores": 0, "unrecoverable": 0,
+                      "already_present": 0, "remaining": 0, "unrecoverable_total": 0}
+    assert "saved-119" not in requested
+    assert migration_decisions(db) == before
+    assert [tuple(row) for row in db.execute("SELECT * FROM photos")] == photos
+    assert service.rehydrate_originals()["already_present"] == 119
+    assert len(requested) == 119
+
+
+def test_rehydration_interruption_and_transient_failure_resume_without_repeating_bytes(library):
+    _, _, db = library
+    content = migration_library(library)
+    before = migration_decisions(db)
+    phase = "interrupt"
+    requested = []
+
+    def handler(request):
+        assert request.url.path.endswith("/content")
+        item = request.url.path.split("/")[-2]
+        requested.append(item)
+        if phase == "interrupt":
+            service.stop.set()
+        if phase == "retry":
+            return httpx.Response(503)
+        return httpx.Response(200, content=content[item])
+
+    service = service_for(library, handler)
+    assert service.rehydrate_originals()["remaining"] == 2
+    service.stop.clear()
+    phase = "retry"
+    result = service.rehydrate_originals()
+    assert result["failed_restores"] == result["remaining"] == 2
+    assert result["unrecoverable"] == 0
+    phase = "complete"
+    assert service.rehydrate_originals()["restored"] == 2
+    assert requested.count("saved-0") == 1
+    assert migration_decisions(db) == before
+
+
+@pytest.mark.parametrize("outcome", ["deleted", "changed"])
+def test_rehydration_reports_unavailable_bytes_without_changing_face_decisions(library, outcome):
+    _, _, db = library
+    migration_library(library, 1)
+    before = migration_decisions(db)
+
+    def handler(request):
+        assert request.url.path.endswith("/content")
+        return httpx.Response(404) if outcome == "deleted" else httpx.Response(200, content=b"changed")
+
+    service = service_for(library, handler)
+    result = service.rehydrate_originals()
+    assert result["unrecoverable"] == result["unrecoverable_total"] == 1
+    assert result["remaining"] == 0
+    assert db.execute("SELECT id,original_state,decision FROM photos").fetchone()[:] == (1, "unrecoverable", "junk")
+    assert migration_decisions(db) == before
+
+
+def test_rehydration_never_overwrites_an_unexpected_existing_original(library):
+    root, _, db = library
+    migration_library(library, 1)
+    photo = db.execute("SELECT * FROM photos").fetchone()
+    target = original_path(photo["sha256"], photo["ext"], root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"unexpected retained bytes")
+    def forbidden(request):
+        pytest.fail("A conflicting local original must not be overwritten by a download")
+    result = service_for(library, forbidden).rehydrate_originals()
+    assert result["failed_restores"] == result["remaining"] == 1
+    assert target.read_bytes() == b"unexpected retained bytes"
+    assert db.execute("SELECT original_state FROM photos").fetchone()[0] == "present"
 
 
 def test_disabled_source_stops_and_resumes_existing_delta(library):
@@ -840,6 +966,30 @@ def test_device_flow_is_nonblocking_private_and_pending_survives_poll(library):
     finally:
         app.release.set()
         auth.thread.join(3)
+    assert db.execute("SELECT state FROM auth_state").fetchone()[0] == "signed_in"
+
+
+def test_sign_in_only_cli_does_not_start_sync_or_change_saved_photo_decisions(library, monkeypatch, capsys):
+    import sync.__main__ as cli
+    root, path, db = library
+    migration_library(library, 1)
+    before = migration_decisions(db)
+    app = FakeMsal()
+    app.release.set()
+    auth = Auth(root, path, app=app, cache=Cache())
+    monkeypatch.setattr(cli, "data_root", lambda: root)
+    monkeypatch.setattr(cli, "connect", lambda role: connect(role, path))
+    monkeypatch.setattr(cli, "Auth", lambda _: auth)
+    def forbidden(*args, **kwargs):
+        pytest.fail("Sign-in-only must not construct an importer or HTTP server")
+    monkeypatch.setattr(cli, "GraphSource", forbidden)
+    monkeypatch.setattr(cli, "SyncService", forbidden)
+    monkeypatch.setattr(cli, "create_app", forbidden)
+    assert cli.main(["--sign-in"]) == 0
+    messages = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert messages[-1] == {"signed_in": True}
+    assert "device_code" not in messages[0] and "access_token" not in messages[0]
+    assert migration_decisions(db) == before
     assert db.execute("SELECT state FROM auth_state").fetchone()[0] == "signed_in"
 
 

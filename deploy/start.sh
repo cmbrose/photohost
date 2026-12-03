@@ -2,7 +2,14 @@
 set -euo pipefail
 root=/srv/photohost
 die() { echo "$*" >&2; exit 1; }
-[[ ${WSL_DISTRO_NAME:-} == photohost ]] || die "Run only in the dedicated photohost distro"
+native=false
+if [[ -n ${PHOTOHOST_NATIVE_CONFIG:-} ]]; then
+    root=$(python3 "${PHOTOHOST_NATIVE_TOOL:?}" _root)
+    source "$(dirname "$PHOTOHOST_NATIVE_TOOL")/linux-adapter.sh"
+    native=true
+else
+    [[ ${WSL_DISTRO_NAME:-} == photohost ]] || die "Run only in the dedicated photohost distro"
+fi
 commit=${1:?Missing committed release}
 [[ $commit =~ ^[0-9a-f]{40,64}$ ]] || die "Invalid release"
 mode=${2:-normal}
@@ -20,8 +27,9 @@ if [[ -f $root/pending ]]; then
 else
     [[ $current == "$commit" ]] || die "Sync the verified main commit before starting"
 fi
+if [[ $native == true ]]; then native_guard; native_compose_file "$commit"; fi
 source deploy/handover.sh
-source deploy/storage.sh
+if [[ $native != true ]]; then source deploy/storage.sh; fi
 source deploy/unavailable.sh
 route=$root/run/routing
 install -d -m 0755 "$root/run/health" "$route"
@@ -47,8 +55,12 @@ fi
 # The originals volume must be mounted before dockerd or any container can see the directory.
 storage_path=${4:--}
 [[ $storage_path != - ]] || storage_path=
-ensure_originals_storage "$storage_path"
-if ! docker info >/dev/null 2>&1; then
+if [[ $native == true ]]; then
+    native_guard
+else
+    ensure_originals_storage "$storage_path"
+fi
+if [[ $native != true ]] && ! docker info >/dev/null 2>&1; then
     start_dockerd
     for _ in {1..60}; do docker info >/dev/null 2>&1 && break; sleep 1; done
     docker info >/dev/null
@@ -66,6 +78,7 @@ stage_schema_preflight "$commit"
 id() { "${compose[@]}" ps -q "$1"; }
 drain() {
     local cid
+    if [[ $native == true ]]; then native_guard; native_intent "$1" no; fi
     cid=$(id "$1")
     if [[ -n $cid ]]; then
         # Docker remembers manual stop across daemon restarts. Never escalate
@@ -73,7 +86,22 @@ drain() {
         timeout 180 docker stop -t -1 "$cid" >/dev/null || die "$1 did not finish draining; inspect before retrying"
     fi
 }
-up() { "${compose[@]}" up --no-build -d --no-deps "$@"; }
+up() {
+    local svc
+    if [[ $native == true ]]; then native_guard; fi
+    "${compose[@]}" up --no-build -d --no-deps "$@"
+    if [[ $native == true ]]; then
+        for svc in "$@"; do [[ $svc == --* ]] || native_intent "$svc" yes; done
+    fi
+}
+run_migrate() {
+    if [[ $native == true ]]; then
+        native_guard
+        "${compose[@]}" run --rm --no-deps -T --name "photohost-native-$PHOTOHOST_NATIVE_JOB-migrate" migrate "$@"
+    else
+        "${compose[@]}" run --rm --no-deps -T migrate "$@"
+    fi
+}
 # True when a running web container's published port refuses connections. A web container that is not
 # running is not "lost": `up` starts it with a fresh proxy. Retried briefly so a slow answer is not a loss.
 web_listener_lost() {
@@ -93,7 +121,7 @@ next=api
 [[ $old != api ]] || next=api-green
 
 schema=0
-"${compose[@]}" run --rm --no-deps -T migrate python -m contracts.migrate --check || schema=$?
+run_migrate python -m contracts.migrate --check || schema=$?
 [[ $schema == 0 || $schema == 42 ]] || die "Schema preflight failed; refusing activation"
 # Hash the effective listener/singleton configuration, not its release directory.
 # Compose excludes build context from its service config hash.
@@ -136,8 +164,14 @@ if [[ -n $reason ]]; then
         # A configuration nginx rejects must not replace a working ingress. Nothing has been touched yet.
         ingress_image=$("${compose[@]}" config --images web)
         if docker image inspect "$ingress_image" >/dev/null 2>&1; then
+            nginx_options=()
+            nginx_mount="$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro"
+            if [[ $native == true ]]; then
+                nginx_options=(--name "photohost-native-$PHOTOHOST_NATIVE_JOB-nginx-check")
+                nginx_mount+=,z
+            fi
             nginx_check=$(docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL \
-                --security-opt no-new-privileges:true -v "$PWD/deploy/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
+                "${nginx_options[@]}" --security-opt no-new-privileges:true -v "$nginx_mount" \
                 "$ingress_image" nginx -t 2>&1) || die "nginx rejects deploy/nginx.conf; the running ingress was not changed: $nginx_check"
         fi
     fi
@@ -159,7 +193,7 @@ if [[ -n $reason ]]; then
     fi
     if [[ $ingress_changed == true ]]; then up --force-recreate web; else up web; fi
     for svc in api api-green worker sync; do drain "$svc"; done
-    "${compose[@]}" run --rm --no-deps -T migrate
+    run_migrate
     up sync
 else
     [[ -n $(id "$old") ]] || die "Active API is missing; inspect before cutover"
@@ -254,4 +288,5 @@ up worker health-watch
 rm -f -- "$root/pending" "$root/run/maintenance-required"
 # A normal deploy leaves a notice the owner announced ahead of time; any start that took the app down ends it.
 [[ -z $reason ]] || unavailable_notice_clear
+if [[ $native == true ]]; then python3 "$PHOTOHOST_NATIVE_TOOL" _finish-start "$commit"; fi
 echo "PhotoHost ready at http://localhost/photos ($next, $commit)"

@@ -10,7 +10,7 @@ from pathlib import Path
 from contracts import connect, data_root, require_originals_marker, transaction, utcnow
 
 from .governor import low_priority
-from .pipeline import Worker
+from .pipeline import Worker, queue_missing_thumbnails
 
 
 @contextlib.contextmanager
@@ -59,7 +59,10 @@ def pulse(stop, db_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Offline versioned photo processing worker")
-    parser.add_argument("--once", action="store_true", help="Perform one bounded stage-first pass, then exit")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--once", action="store_true", help="Perform one bounded stage-first pass, then exit")
+    mode.add_argument("--queue-missing-thumbnails", action="store_true",
+                      help="With writers stopped, requeue omitted previews only; do not process any stages")
     parser.add_argument("--retry-failed", action="store_true", help="Reset exhausted/backed-off failures before processing")
     parser.add_argument("--root", type=Path, default=data_root())
     parser.add_argument("--db", type=Path)
@@ -68,6 +71,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.batch_size <= 0:
         parser.error("--batch-size must be positive")
+    if args.queue_missing_thumbnails and args.retry_failed:
+        parser.error("--queue-missing-thumbnails cannot reset unrelated failures")
     db_path = args.db or args.root / "db" / "photos.sqlite"
     require_originals_marker(args.root)
     low_priority()
@@ -78,6 +83,12 @@ def main(argv=None):
     signal.signal(signal.SIGINT, shutdown)
     with worker_lock(args.root):
         db = connect("worker", db_path)
+        if args.queue_missing_thumbnails:
+            try:
+                print(json.dumps(queue_missing_thumbnails(db, args.root)))
+                return 0
+            finally:
+                db.close()
         worker = Worker(db=db, root=args.root, device=args.device, batch_size=args.batch_size,
                         tolerate_heartbeat_contention=not args.once)
         worker.recover()

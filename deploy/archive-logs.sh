@@ -3,6 +3,10 @@
 # Lines are split by the UTC day Docker logged them, one private gzip file per
 # container and day, so retention follows log age rather than when a file was last appended.
 set -euo pipefail
+if [[ -n ${PHOTOHOST_NATIVE_CONFIG:-} ]]; then
+    source "$(dirname "${PHOTOHOST_NATIVE_TOOL:?}")/linux-adapter.sh"
+    native_guard
+fi
 archive=${PHOTOHOST_LOG_ARCHIVE:-/srv/photohost/logs/containers}
 keep_days=${PHOTOHOST_LOG_ARCHIVE_DAYS:-14}
 [[ "$keep_days" =~ ^[0-9]+$ ]] || { echo "PHOTOHOST_LOG_ARCHIVE_DAYS must be a whole number" >&2; exit 1; }

@@ -21,6 +21,13 @@ Compose defaults to a 2-core/6-GiB worker and the in-app 4-GiB model budget.
 Portable `.tools` and `.venv` directories are local verification tools only,
 not the production hosting environment; neither is committed.
 
+For the operator-run native Linux migration adapter, see
+[`deploy/LINUX.md`](deploy/LINUX.md). It retains the Windows/WSL path and adds
+explicit snapshot adoption, identity-preserving original/preview recovery,
+guarded native deployment and desired-state resume. It does not install or
+configure the host. Actual Bazzite, SELinux, NVIDIA and systemd qualification
+is required on the new machine; native agents and bridges remain paused.
+
 Clicking a named person on People opens the same page as searching `@"Name"`;
 if two people share that name, it opens that search page for the selected
 person (`#search?person_id=N`). Every photo grid offers date taken and date

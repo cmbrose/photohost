@@ -1,3 +1,4 @@
+import json
 import os
 import re
 from pathlib import Path
@@ -34,6 +35,16 @@ def require_originals_marker(root: Path | None = None) -> None:
         raise StorageUnavailable(
             f"{marker} is missing or unreadable: the originals storage is not mounted, was not initialized "
             "or has failed. Refusing to continue; run Start-PhotoHost.ps1 so it can mount the storage volume.")
+    expected = os.environ.get("PHOTOHOST_EXPECTED_ORIGINALS_ID")
+    if expected:
+        try:
+            valid = (re.fullmatch(r"[a-f0-9]{32}", expected) and not marker.is_symlink()
+                     and marker.stat().st_size <= 4096)
+            value = json.loads(marker.read_text(encoding="utf-8")) if valid else {}
+        except (OSError, ValueError):
+            value = {}
+        if not isinstance(value, dict) or value.get("store") != "photohost-originals" or value.get("id") != expected:
+            raise StorageUnavailable("The originals marker does not match the configured library identity.")
 
 
 def _hash(value: str) -> str:

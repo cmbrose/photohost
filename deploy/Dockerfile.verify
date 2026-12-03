@@ -1,0 +1,27 @@
+# Supply a locally built Dockerfile ml-runtime stage; linux.py pins its image ID before using it.
+ARG PHOTOHOST_VERIFY_BASE
+FROM node:26-bookworm-slim@sha256:0042e17d232a87a2cd485be1da7900fca4d10a4ad11b29e9285da1d2e54798c9 AS node
+
+FROM ${PHOTOHOST_VERIFY_BASE} AS python
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends git curl iproute2 procps \
+    && rm -rf /var/lib/apt/lists/*
+COPY requirements-test.lock /opt/photohost-tests/requirements-test.lock
+RUN pip install --no-cache-dir --require-hashes --no-deps -r /opt/photohost-tests/requirements-test.lock
+WORKDIR /code
+ENTRYPOINT []
+CMD ["python", "-m", "pytest", "-q"]
+
+FROM python AS browser
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/ /usr/local/lib/node_modules/
+RUN ln -s /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
+    && ln -s /usr/local/lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+WORKDIR /opt/photohost-frontend
+COPY api/frontend/package.json api/frontend/package-lock.json api/frontend/.npmrc ./
+RUN npm ci --ignore-scripts --no-audit --no-fund \
+    && npx playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/* /tmp/.npm
+WORKDIR /work/api/frontend
+CMD ["bash"]

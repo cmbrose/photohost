@@ -15,7 +15,12 @@ stage_schema_preflight() (
     }
     trap cleanup_schema_stage EXIT
     # Never start the export container: its only purpose is to read a built artifact.
-    created=$(docker create --network none --entrypoint /bin/true photohost:candidate)
+    if [[ -n ${PHOTOHOST_NATIVE_CONFIG:-} ]]; then
+        created=$(docker create --name "photohost-native-$PHOTOHOST_NATIVE_JOB-schema-export" \
+            --network none --entrypoint /bin/true photohost:candidate)
+    else
+        created=$(docker create --network none --entrypoint /bin/true photohost:candidate)
+    fi
     [[ $created =~ ^[0-9a-f]{64}$ ]] || die "Could not create schema checker export container"
     cid=$created
     docker cp "$cid:/usr/local/bin/photohost-schema-preflight" "$temporary/check"

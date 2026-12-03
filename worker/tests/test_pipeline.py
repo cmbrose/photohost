@@ -773,6 +773,44 @@ def test_libvips_thumbnail_outputs_or_explicit_dependency_failure(store):
         assert row(db, "photos", photo)["thumbs_ready_at"] == original["thumbs_ready_at"]
 
 
+def test_missing_previews_can_be_requeued_without_reprocessing_faces_or_other_stages(store):
+    from contracts import thumbnail_path
+    from worker.pipeline import queue_missing_thumbnails
+    root, seed, db, worker, add, _ = store
+    photo, _ = add()
+    complete, _ = add(color="green")
+    purged, _ = add(color="yellow")
+    for candidate in (photo, complete, purged):
+        assert worker.run_stage(candidate, "metadata") == "done"
+        assert worker.run_stage(candidate, "thumbs") == "done"
+    worker.models.faces = lambda image: [dict(
+        x=.1, y=.1, w=.2, h=.2, det_score=.99, embedding=np.eye(1, 512)[0])]
+    assert worker.run_stage(photo, "faces") == "done"
+    face = db.execute("SELECT id FROM faces WHERE photo_id=?", (photo,)).fetchone()[0]
+    with transaction(seed):
+        seed.execute("INSERT INTO people(id,owner_id,name,created_at) VALUES(81,1,'Retained name','2026-01-02')")
+        seed.execute("INSERT INTO face_labels VALUES(?,81,'2026-01-02',1)", (face,))
+        seed.execute("INSERT INTO face_overrides VALUES(?,81)", (face,))
+        seed.execute("UPDATE photos SET original_state='purged' WHERE id=?", (purged,))
+    for candidate in (photo, purged):
+        digest = row(db, "photos", candidate)["sha256"]
+        thumbnail_path(digest, 1600, root).unlink()
+    def preserved():
+        return {name: [tuple(item) for item in db.execute(f"SELECT * FROM {name}")]
+                for name in ("photos", "faces", "vec_faces", "people", "face_labels", "face_overrides")}
+    before = preserved()
+    other_stages = [tuple(item) for item in db.execute("SELECT * FROM stage_runs WHERE stage!='thumbs'")]
+    assert queue_missing_thumbnails(db, root) == {"missing_previews": 1, "thumbnail_rows_requeued": 1}
+    assert worker.eligible(photo, "thumbs")
+    assert not worker.eligible(photo, "faces")
+    assert not worker.eligible(complete, "thumbs")
+    assert not worker.eligible(purged, "thumbs")
+    assert worker.run_stage(photo, "thumbs") == "done"
+    assert queue_missing_thumbnails(db, root) == {"missing_previews": 0, "thumbnail_rows_requeued": 0}
+    assert preserved() == before
+    assert [tuple(item) for item in db.execute("SELECT * FROM stage_runs WHERE stage!='thumbs'")] == other_stages
+
+
 def test_cycle_refreshes_thresholds_and_yields_without_claiming(store):
     _, seed, db, worker, add, _ = store
     photo, _ = add()

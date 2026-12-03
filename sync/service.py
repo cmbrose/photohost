@@ -263,54 +263,91 @@ class SyncService:
             if changed:
                 self._unlink_if_unused(db, photo)
 
+    def _restore_photo(self, db, photo):
+        photo_id = photo["id"]
+        candidates = db.execute(
+            """SELECT i.drive_item_id,s.drive_id FROM source_items i
+            JOIN sources s ON s.id=i.source_id WHERE i.photo_id=? AND i.remote_deleted=0""",
+            (photo_id,),
+        ).fetchall()
+        retry = False
+        for candidate in candidates:
+            temporary = None
+            try:
+                temporary, digest, _ = self.store.download(
+                    self.source, candidate["drive_id"], candidate["drive_item_id"])
+                if digest != photo["sha256"]:
+                    log.warning("Restore verification failed for photo %s: remote content changed", photo_id)
+                    continue
+                self.store.install(temporary, digest, photo["ext"])
+                with transaction(db):
+                    db.execute("UPDATE photos SET original_state='present',purged_at=NULL WHERE id=?",
+                               (photo_id,))
+                return "restored"
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code not in (404, 410):
+                    retry = True
+                    log.warning("Restore of photo %s deferred after HTTP %s",
+                                photo_id, error.response.status_code)
+                else:
+                    log.warning("Restore copy for photo %s is no longer available (HTTP %s)",
+                                photo_id, error.response.status_code)
+            except (httpx.TransportError, OSError):
+                retry = True
+                log.warning("Restore of photo %s deferred after a network or local storage failure",
+                            photo_id)
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+        if retry:
+            return "failed_restores"
+        with transaction(db):
+            db.execute("UPDATE photos SET original_state='unrecoverable' WHERE id=?", (photo_id,))
+        log.warning("Photo %s is unrecoverable: no unchanged remote copy is available", photo_id)
+        return "unrecoverable"
+
     def restore(self, db):
         result = {"restored": 0, "failed_restores": 0, "unrecoverable": 0}
         for row in db.execute("SELECT photo_id FROM v_restore_due").fetchall():
             photo = db.execute("SELECT * FROM photos WHERE id=?", (row[0],)).fetchone()
-            candidates = db.execute(
-                """SELECT i.drive_item_id,s.drive_id FROM source_items i
-                JOIN sources s ON s.id=i.source_id WHERE i.photo_id=? AND i.remote_deleted=0""",
-                (row[0],),
-            ).fetchall()
-            restored, retry = False, False
-            for candidate in candidates:
-                temporary = None
-                try:
-                    temporary, digest, _ = self.store.download(
-                        self.source, candidate["drive_id"], candidate["drive_item_id"])
-                    if digest != photo["sha256"]:
-                        log.warning("Restore verification failed for photo %s: remote content changed", row[0])
-                        continue
-                    self.store.install(temporary, digest, photo["ext"])
-                    with transaction(db):
-                        db.execute("UPDATE photos SET original_state='present',purged_at=NULL WHERE id=?",
-                                   (row[0],))
-                    restored = True
-                    result["restored"] += 1
-                    break
-                except httpx.HTTPStatusError as error:
-                    if error.response.status_code not in (404, 410):
-                        retry = True
-                        log.warning("Restore of photo %s deferred after HTTP %s",
-                                    row[0], error.response.status_code)
-                    else:
-                        log.warning("Restore copy for photo %s is no longer available (HTTP %s)",
-                                    row[0], error.response.status_code)
-                except (httpx.TransportError, OSError):
-                    retry = True
-                    log.warning("Restore of photo %s deferred after a network or local storage failure",
-                                row[0])
-                finally:
-                    if temporary is not None:
-                        temporary.unlink(missing_ok=True)
-            if not restored and not retry:
-                with transaction(db):
-                    db.execute("UPDATE photos SET original_state='unrecoverable' WHERE id=?", (row[0],))
-                result["unrecoverable"] += 1
-                log.warning("Photo %s is unrecoverable: no unchanged remote copy is available", row[0])
-            elif not restored:
-                result["failed_restores"] += 1
+            result[self._restore_photo(db, photo)] += 1
         return result
+
+    def rehydrate_originals(self):
+        """Operator-only restore with all other writers stopped; never run delta, recovery or purge."""
+        require_originals_marker(self.root)
+        db = connect("sync", self.db_path)
+        result = {"restored": 0, "failed_restores": 0, "unrecoverable": 0,
+                  "already_present": 0, "remaining": 0}
+        try:
+            self._settings(db)
+            if self.auth:
+                self.auth.token(refresh=True)
+            for photo in db.execute(
+                    "SELECT * FROM photos WHERE original_state='present' ORDER BY id").fetchall():
+                if self.stop.is_set():
+                    break
+                path = original_path(photo["sha256"], photo["ext"], self.root)
+                if path.is_file() and not path.is_symlink() and path.stat().st_size == photo["bytes"]:
+                    result["already_present"] += 1
+                    continue
+                if path.exists() or path.is_symlink():
+                    log.error("Rehydration refuses an unexpected local file for photo %s", photo["id"])
+                    result["failed_restores"] += 1
+                    continue
+                require_originals_marker(self.root)
+                result[self._restore_photo(db, photo)] += 1
+            for photo in db.execute(
+                    "SELECT sha256,ext,bytes FROM photos WHERE original_state='present'").fetchall():
+                path = original_path(photo["sha256"], photo["ext"], self.root)
+                if not path.is_file() or path.is_symlink() or path.stat().st_size != photo["bytes"]:
+                    result["remaining"] += 1
+            result["unrecoverable_total"] = db.execute(
+                "SELECT count(*) FROM photos WHERE original_state='unrecoverable'").fetchone()[0]
+            log.info("Original rehydration: %s", json.dumps(result, sort_keys=True))
+            return result
+        finally:
+            db.close()
 
     def run_once(self):
         db = connect("sync", self.db_path)

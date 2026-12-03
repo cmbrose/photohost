@@ -4,31 +4,10 @@ $ErrorActionPreference = 'Stop'
 # for one tree is valid for every other commit whose inputs are identical. Exclusions are
 # deliberate: a new path counts as an input unless it is listed here.
 $script:VerifyRoot = '/srv/photohost/verified'
-$script:VerifyRunner = @(
-    'deploy/PhotoHostVerify.ps1', 'deploy/Test-PhotoHostTree.ps1', 'deploy/verify.sh', 'deploy/pytest_shard.py',
-    'deploy/PhotoHostAdmission.ps1', 'deploy/PhotoHostWindow.ps1', 'deploy/PhotoHostStorage.ps1', 'deploy/PhotoHostRelease.ps1',
-    '.github/skills/automated-improvement-agent/SKILL.md', 'api/suggestion-router.md'
-)
-$script:VerifySuites = [ordered]@{
-    python = @{
-        # Keep in sync with deploy/verify.sh.
-        Image = 'photohost-duplicate-eval-test:latest'
-        CompilerImage = 'node:22@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb'
-        # test_maintenance_page.py runs the shell inside Stop-PhotoHost.ps1 and Set-PhotoHostMaintenance.ps1, and the
-        # startup tests compare the readiness probe in Start-PhotoHost.ps1 with Start-PhotoHostOnBoot.ps1's copy, so
-        # those four operator scripts are inputs.
-        Exclude = '\.md$|^\.github/|^api/frontend/|^api/changelog\.json$|^deploy/(?!(?:Stop-PhotoHost|Set-PhotoHostMaintenance|Start-PhotoHost|Start-PhotoHostOnBoot)\.ps1$)[^/]+\.ps1$'
-    }
-    browser = @{
-        Image = 'photohost-contribution-browser:latest'
-        Exclude = '\.md$|^\.git(?!hub/extensions/(health-incidents|suggestion-router)/)|^worker/|^sync/|^tests/|^fixtures/|^api/tests/test_|^api/changelog\.json$|^deploy/(?!nginx\.conf$|bridge-admission(?:\.test)?\.mjs$|maintenance/public/)|^Dockerfile$|^compose\.yml$|^Makefile$|^requirements|^\.env\.example$|^conftest\.py$'
-    }
-    # Adding a changelog entry reruns only this suite, which checks the entry rules.
-    changelog = @{
-        Image = 'photohost-duplicate-eval-test:latest'
-        Include = '^api/__init__\.py$|^api/changelog\.(json|py)$|^api/tests/test_changelog\.py$|^conftest\.py$|^pyproject\.toml$'
-    }
-}
+$suiteConfig = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'verify-suites.json') -Raw |
+    ConvertFrom-Json -AsHashtable
+$script:VerifyRunner = @($suiteConfig.runner)
+$script:VerifySuites = $suiteConfig.suites
 
 function Get-PhotoHostSuiteKeys {
     param([Parameter(Mandatory)][string]$Repo, [Parameter(Mandatory)][string]$Commit)

@@ -7,7 +7,8 @@ from pathlib import Path
 
 import numpy as np
 
-from contracts import StorageUnavailable, connect, data_root, original_path, require_originals_marker, transaction, utcnow
+from contracts import (StorageUnavailable, connect, data_root, original_path, require_originals_marker,
+                       thumbnail_path, transaction, utcnow)
 from contracts.constants import FACE_DIM, IMAGE_DIM, STAGES
 from contracts.stages import DEPENDENCIES, digest, shared_base_versions, stage_version
 
@@ -53,6 +54,23 @@ def failure_category(exc):
 def update_photo(db, photo_id, values):
     db.execute("UPDATE photos SET " + ",".join(f"{key}=?" for key in values) + " WHERE id=?",
                (*values.values(), photo_id))
+
+
+def queue_missing_thumbnails(db, root):
+    """Restore omitted previews without resetting recognition or human decisions."""
+    require_originals_marker(root)
+    needed = reset = 0
+    with transaction(db):
+        for photo in db.execute("SELECT id,sha256 FROM photos WHERE original_state='present'"):
+            paths = [thumbnail_path(photo["sha256"], size, root) for size in (256, 1600)]
+            if all(path.is_file() and not path.is_symlink() and path.stat().st_size for path in paths):
+                continue
+            needed += 1
+            reset += db.execute(
+                """UPDATE stage_runs SET status='failed',attempts=0,run_after=NULL,
+                   error='Derived thumbnails missing after restore',updated_at=?
+                   WHERE photo_id=? AND stage='thumbs'""", (utcnow(), photo["id"])).rowcount
+    return {"missing_previews": needed, "thumbnail_rows_requeued": reset}
 
 
 def screen_size(width, height):

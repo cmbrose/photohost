@@ -82,7 +82,7 @@ while (remaining := deadline - time.monotonic()) > 0:
     record(info.si_signo)
 '''
 
-START_BLOCK = re.compile(r"^if ! docker info .*?^fi$", re.S | re.M)
+START_BLOCK = re.compile(r"^if \[\[ \$native != true \]\] && ! docker info .*?^fi$", re.S | re.M)
 
 
 class Terminal:
@@ -165,14 +165,25 @@ def terminal(tmp_path):
 @pytest.mark.parametrize("shell_options", ["", "set -m\n"], ids=["plain", "job-control"])
 def test_dockerd_gets_a_session_of_its_own_so_a_closing_terminal_cannot_hang_it_up(terminal, shell_options):
     block = START_BLOCK.search((ROOT / "deploy" / "start.sh").read_text())
-    assert block, "start.sh no longer starts dockerd in a block that begins with 'if ! docker info'"
-    result, leader = terminal.run(f'{shell_options}source "{ROOT}/deploy/handover.sh"\n{block.group(0)}\n'
+    assert block, "start.sh no longer contains the guarded WSL daemon-start block"
+    result, leader = terminal.run(f'{shell_options}native=false\nsource "{ROOT}/deploy/handover.sh"\n{block.group(0)}\n'
                                   'kill -0 "$dockerd_pid" 2>/dev/null && echo "dockerd_pid is alive" || true')
     assert result.returncode == 0, result.stdout
     assert "dockerd_pid is alive" in result.stdout, "dockerd_pid does not name a live process"
     pid, sid, pgid = map(int, (terminal.fake / "session").read_text().split())
     assert sid != leader and (sid, pgid) == (pid, pid), "dockerd still shares the session that launched it"
     assert terminal.signals() == ["SIGUSR1"], "dockerd was hung up when the launching session ended"
+
+
+def test_native_start_does_not_probe_or_launch_the_shared_daemon(terminal):
+    block = START_BLOCK.search((ROOT / "deploy" / "start.sh").read_text())
+    assert block
+    result, _ = terminal.run('native=true\n'
+                             'docker() { echo "unexpected daemon probe"; return 99; }\n'
+                             'start_dockerd() { echo "unexpected daemon launch"; return 99; }\n'
+                             f'{block.group(0)}\n')
+    assert result.returncode == 0, result.stdout
+    assert "unexpected daemon" not in result.stdout
 
 
 def test_a_dockerd_left_in_the_launching_session_is_hung_up(terminal):
