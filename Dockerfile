@@ -1,5 +1,5 @@
 # The offline verifier uses this same pinned Debian compiler image.
-FROM node:22@sha256:e13726ca604184d7a91fcacab1fc09eefd642dc28e79ac34e85540dd93b78cfb AS schema-preflight
+FROM node:25@sha256:78839ac448c23517f8eab2e8f7943d9b4f73979eb7f8bed2c73dbf72ff869e7b AS schema-preflight
 COPY deploy/schema-preflight.c deploy/build-schema-preflight.sh /build/
 RUN sh /build/build-schema-preflight.sh /usr/local/bin/photohost-schema-preflight \
     && /usr/local/bin/photohost-schema-preflight --self-test
